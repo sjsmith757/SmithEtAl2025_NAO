@@ -1,0 +1,8 @@
+*.pyc
+*.tar
+*.gz
+*.png
+*.jpg
+MERRA2_figs
+.ipynb_checkpoints
+*.script
