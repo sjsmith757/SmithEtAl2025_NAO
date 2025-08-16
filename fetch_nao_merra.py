@@ -1,32 +1,24 @@
-from typing import Optional, Union
+from typing import Optional
 import xarray as xr
-import sys
 import os
 from pathlib import Path
 from tqdm import tqdm
 from multiprocessing import Pool
 import logging
 
-sys.path.extend(
-    [os.environ["tools"], os.environ["fawa"], os.environ["tools"] + "/MERRA"]
-)
-
-from xr_tools import area_ave, vint
-from get_merra2_data import fetch_merra_data, parse_atts, get_oname
-from calc_epflx import calc_EMFC, match_grid
+from utils.xr_tools import area_ave, vint
+from utils.get_merra2_data import fetch_merra_data, parse_atts, get_oname
+from utils.calc_emfc import calc_EMFC, match_grid
 
 DEBUG = False
 
 ROOT = Path(os.environ["merra2"]) / "6hrly"
 TMPDIR = ROOT / "UV"
-PHISNC = ROOT.parent / "MERRA2_101.const_2d_asm_Nx.PHIS.nc"
 
 
 def get_ofile(url: str, var: str) -> Path:
-    of = (
-        ROOT
-        / var
-        / get_oname(parse_atts(url)["LABEL"], TMPDIR).replace(TMPDIR.name, var)
+    of = (ROOT / var) / get_oname(parse_atts(url)["LABEL"], TMPDIR).replace(
+        TMPDIR.name, var
     )
     if var != TMPDIR.name:
         of = Path(str(of).replace("MERRA2_401.", "MERRA2_400."))
@@ -55,7 +47,7 @@ def download_and_process_file(
     nsbounds = slice(5, 90)
 
     def fmt_bnds(bnds: slice):
-        def dirstr(bnd: Union[float, int]) -> str:
+        def dirstr(bnd: float | int) -> str:
             return "E" if (bnd > 0 and bnd < 180) else "W"
 
         return (

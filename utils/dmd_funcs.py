@@ -2,9 +2,6 @@ from functools import partial
 from typing import Callable, Literal, Union, Tuple, Optional
 import warnings
 import numpy as np
-from pydmd import DMD
-from pydmd.utils import compute_tlsq
-from pydmd.snapshots import Snapshots
 import xarray as xr
 
 SelType = Union[int, slice]
@@ -14,7 +11,7 @@ def projmag(X: np.ndarray, e: np.ndarray) -> float:
     return np.linalg.norm((X @ e) / np.linalg.norm(e)) / np.linalg.norm(X)  # type: ignore
 
 
-def jian_dmd(
+def exact_dmd(
     X: np.ndarray,
     tau: int,
     n: Union[int, float] = 5,
@@ -93,12 +90,12 @@ def lag_dmd(
     X: np.ndarray, tau: int, n: Union[int, float] = 5, ord: Literal[1, 2] = 1
 ) -> Tuple[np.ndarray, np.ndarray]:
 
-    eigs0, Phi = jian_dmd(X, tau, n)
+    eigs0, Phi = exact_dmd(X, tau, n)
     if ord not in [1, 2]:
         raise ValueError("only first and second order schemes implemented")
 
-    def get_lagged_eigs(lag):
-        return jian_dmd(X, lag, Phi.shape[1], correct_eigs=False).imag
+    def get_lagged_eigs(lag: int) -> np.ndarray:
+        return exact_dmd(X, lag, Phi.shape[1], correct_eigs=False)[0].imag
 
     if tau > ord:
         if ord == 1:
@@ -119,7 +116,7 @@ def xr_dmd(
     arr: xr.DataArray, lag: int, n: Union[int, float], ord: Literal[0, 1, 2] = 0
 ) -> Tuple[xr.DataArray, xr.DataArray, xr.DataArray]:
     """
-    DMD wrapper for jian_dmd for xarray objects
+    DMD wrapper for exact_dmd for xarray objects
 
     Parameters
     ----------
@@ -129,11 +126,11 @@ def xr_dmd(
         patterns. Dimensions beginning with "lat" or "lev" will be weighted according
         to mass, assuming that "lev" represents isobaric levels. The resulting modes
         will be of size nlev-2 if the original size of "lev" is nlev since centered
-        differences are used to compute the mass weighting. See X in jian_dmd
+        differences are used to compute the mass weighting. See X in exact_dmd
     lag : int
-        the lag for estimating the lagged covariance (see tau in jian_dmd)
+        the lag for estimating the lagged covariance (see tau in exact_dmd)
     n : int or float
-        the number of modes to keep (see jian_dmd)
+        the number of modes to keep (see exact_dmd)
 
     Returns
     -------
@@ -154,7 +151,7 @@ def xr_dmd(
         weights = weights * -(lev.diff("lev") + lev.diff("lev", label="lower")) / 2
         arr_rnm = arr_rnm.sel(lev=weights["lev"])
     arr_weight = (arr_rnm * np.sqrt(weights)).stack(grid=stack_list)
-    dmd_func: Callable = jian_dmd if ord == 0 else partial(lag_dmd, ord=ord)  # type: ignore
+    dmd_func: Callable = exact_dmd if ord == 0 else partial(lag_dmd, ord=ord)  # type: ignore
     dmdres: Tuple[xr.DataArray, xr.DataArray] = xr.apply_ufunc(
         dmd_func,
         arr_weight,
@@ -270,64 +267,6 @@ def recover_dmd(
     ).real
 
 
-class LagDMD(DMD):
-    def fit(self, X, lag=1):
-        """
-        Compute the Dynamic Mode Decomposition to the input data.
-
-        :param X: the input snapshots.
-        :type X: numpy.ndarray or iterable
-
-        :param lag: the lag between snapshots (number of timesteps)
-        :type lag: int
-        """
-
-        self._reset()
-        self._snapshots_holder = Snapshots(X)
-
-        n_samples = self.snapshots.shape[1]
-        X = self.snapshots[:, :-lag]
-        Y = self.snapshots[:, lag:]
-
-        X, Y = compute_tlsq(X, Y, self._tlsq_rank)
-        self._svd_modes, _, _ = self.operator.compute_operator(X, Y)
-
-        # Default timesteps
-        self._set_initial_time_dictionary({"t0": 0, "tend": n_samples - lag, "dt": 1})
-
-        self._b = self._compute_amplitudes()
-        self._lag = lag
-
-        return self
-
-    @property
-    def eigs(self):
-        """
-        Get the eigenvalues of A tilde.
-
-        :return: the eigenvalues from the eigendecomposition of `atilde`.
-        :rtype: numpy.ndarray
-        """
-        if self.fitted:
-            eigs = None
-            if not self._modes_activation_bitmask_proxy:
-                self._allocate_modes_bitmask_proxy()
-                # if the value is still None, it means that we cannot create
-                # the proxy at the moment
-                if not self._modes_activation_bitmask_proxy:
-                    eigs = self.operator.eigenvalues
-            if eigs is None:
-                eigs = self._modes_activation_bitmask_proxy.eigs
-
-            # because numpy uses complex log, sometimes real eigenvalues get an
-            # imaginary part (given phase -pi instead of 0)
-            log_eigs = np.log(eigs) / self._lag
-            bad_real_eigs = np.isclose(np.abs(log_eigs.imag), np.pi / self._lag)
-            log_eigs[bad_real_eigs] = log_eigs[bad_real_eigs].real
-
-            return log_eigs
-
-
 def generate_synth_data(B, tau, freq):
     from ARFeedbackModel import ARFeedbackModel
 
@@ -359,12 +298,12 @@ def test_dmd_eigs():
     true_eigs = np.linalg.eig(true_Atilde).eigenvalues
     lag_eigs = []
     lag2_eigs = []
-    jian_eigs = []
+    exact_eigs = []
     end_lag = 25
     for lag in range(1, freq * end_lag + 1):
         lag_eigs.append(lag_dmd(model.z.T, lag, n=2)[0])
         lag2_eigs.append(lag_dmd(model.z.T, lag, n=2, ord=2)[0])
-        jian_eigs.append(jian_dmd(model.z.T, lag, n=2)[0])
+        exact_eigs.append(exact_dmd(model.z.T, lag, n=2)[0])
     lags = np.arange(1.0, freq * end_lag + 1.0) / freq
     plt.plot(lags, -1 / np.real(lag_eigs)[:, 0] / freq, label="")
     plt.axhline(-1 / true_eigs[0].real, c="tab:blue", ls="--")
@@ -395,7 +334,7 @@ def test_dmd_eigs():
     )
     ax2.plot(
         lags,
-        2 * np.pi / np.imag(jian_eigs)[:, 0] / freq,
+        2 * np.pi / np.imag(exact_eigs)[:, 0] / freq,
         c="tab:orange",
         ls="-.",
         label="no correction",

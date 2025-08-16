@@ -4,40 +4,30 @@ import numpy as np
 import xarray as xr
 import os
 import matplotlib.pyplot as plt
-from matplotlib.colors import BoundaryNorm
-from matplotlib.collections import PathCollection
-from dmd_funcs import xr_dmd, recover_dmd
+from matplotlib.contour import ContourSet, QuadContourSet
 from matplotlib.animation import FuncAnimation, PillowWriter
 from functools import partial
-from typing import Union, Optional
-import sys
-from scipy.signal import detrend
+from typing import Optional
 from string import ascii_lowercase as alphabet
+from utils.dmd_funcs import xr_dmd, recover_dmd
+from calc_EOF import comp_anoms
+from utils.lanczos_filter import lanczos_low_pass
+from utils.calc_emfc import match_grid
+from functools import lru_cache
 
-# from dmd_funcs import jian_dmd
-# from scipy.linalg import sqrtm
+ROOT = Path(os.environ["merra2"]) / "6hrly"
 
-sys.path.extend([os.environ["tools"], os.environ["fawa"]])
-from lanczos_filter import lanczos_low_pass
-from xr_qgpv import match_qgpv_grid
 
-SelType = Union[int, slice]
-
-SAVE = True
-ANIMATE = False
-
-UNC = (
-    Path(os.environ["merra2"])
-    # / "6hrly/MERRA2.inst6_3d_ana_Np.U_NABAR.2005_2019.nc"
-    / "6hrly/MERRA2_100.inst6_3d_ana_Np.U_NABAR.19800101_20231231.nc"
-)
-EOFs = xr.open_dataset(
-    Path(os.environ["merra2"] + "/6hrly/EOFs")
-    / "MERRA2_100.inst6_3d_ana_Np.UNAO_2D.1980_2023.nc"
-)["EOF"].sel(season="ann", lev=slice(900, 100))
-EOFs /= EOFs.stack(grid=["lev", "lat"]).reduce(np.linalg.norm, "grid").unstack()
-Z1 = EOFs.sel(pcrank=0) + 1j * EOFs.sel(pcrank=1)
-Z2 = EOFs.sel(pcrank=1) + 1j * EOFs.sel(pcrank=0)
+@lru_cache
+def build_z1z2() -> tuple[xr.DataArray, xr.DataArray]:
+    with xr.open_dataset(
+        ROOT / "EOFs/MERRA2_100.inst6_3d_ana_Np.UNAO_2D.1980_2023.nc"
+    ) as ds:
+        EOFs = ds["EOF"].sel(season="ann", lev=slice(900, 100))
+    EOFs /= EOFs.stack(grid=["lev", "lat"]).reduce(np.linalg.norm, "grid").unstack()
+    z1 = EOFs.sel(pcrank=0) + 1j * EOFs.sel(pcrank=1)
+    z2 = EOFs.sel(pcrank=1) + 1j * EOFs.sel(pcrank=0)
+    return z1, z2
 
 
 def projmag(X: np.ndarray, e: np.ndarray) -> float:
@@ -46,14 +36,16 @@ def projmag(X: np.ndarray, e: np.ndarray) -> float:
     )
 
 
-def check12(X: xr.DataArray):
-
+def check12(X: xr.DataArray) -> float:
+    z1, z2 = build_z1z2()
     stacked = {"grid": ["lev", "lat"]}
-    arr = X.sel(lat=Z1.lat, lev=Z1.lev).stack(stacked).values
-    return max([projmag(arr, iZ.stack(stacked).values) for iZ in [Z1, Z2]])
+    arr = X.sel(lat=z1.lat, lev=z1.lev).stack(stacked).values
+    return max([projmag(arr, iZ.stack(stacked).values) for iZ in [z1, z2]])
 
 
-def plot_dmd(eigs: xr.DataArray, Z: xr.DataArray, nmodes: Optional[int] = 12):
+def plot_dmd(
+    eigs: xr.DataArray, Z: xr.DataArray, nmodes: Optional[int] = 12, save: bool = False
+):
     ceigs = np.abs(eigs.imag) > 1e-12
     plot_eigs = [0] + [i for i in Z.mode.values[1:] if ~(ceigs[i] and ceigs[i - 1])]
     if nmodes is None:
@@ -61,23 +53,13 @@ def plot_dmd(eigs: xr.DataArray, Z: xr.DataArray, nmodes: Optional[int] = 12):
     plotZ = Z.sel(mode=plot_eigs).isel(mode=slice(0, nmodes))
     ceigs = ceigs[plot_eigs][:nmodes]
     plotZ = plotZ * xr.where(ceigs, 2.0 + 2.0j, 1.0)
-    # rvmax = np.max(
-    #     [
-    #         plotZ.real.quantile(0.98),
-    #         -plotZ.real.quantile(0.02),
-    #         plotZ.imag.quantile(0.98),
-    #         -plotZ.imag.quantile(0.02),
-    #     ]
-    # )
-    # rlevels = np.linspace(-rvmax, rvmax, 8)
     rlevels = np.linspace(-7.0, 7.0, 8)
     nrows = (nmodes + 2) // 3 + 1
     fig, axs = plt.subplots(
-        nrows,
-        3,
+        *(nrows, 3),
         sharey=True,
         figsize=(6.5, 2.125 * nrows),
-        dpi=300 if SAVE else 100,
+        dpi=300 if save else 100,
         gridspec_kw={"height_ratios": (nrows - 1) * [1.0] + [0.08]},
     )
     ax: plt.Axes
@@ -140,199 +122,125 @@ def plot_dmd(eigs: xr.DataArray, Z: xr.DataArray, nmodes: Optional[int] = 12):
     cax = fig.add_subplot(axs[0, 0].get_gridspec()[-1, :])
     plt.colorbar(cs, cax=cax, location="bottom", label="[m/s]")
     plt.tight_layout()
-    # for is_c, eig, ax in zip(ceigs, eigs[plot_eigs].values, axs.flatten()):
-    #     ax.text(
-    #         -0.15 if is_c else 0.18,
-    #         1.02,
-    #         rf"$\sigma^{{-1}}$: {1/eig.real:.1f} days",
-    #         ha="left",
-    #         va="bottom",
-    #         size=10,
-    #         bbox={"fc": plt.cm.RdBu_r(0.6), "ec": "none", "pad": 0.2},
-    #         color="none",
-    #         transform=ax.transAxes,
-    #     )
-    #     if is_c:
-    #         ax.text(
-    #             0.53,
-    #             1.025,
-    #             rf"$\mathcal{{T}}\,$: {2*np.pi/eig.imag:.1f} days",
-    #             ha="left",
-    #             va="bottom",
-    #             size=10,
-    #             bbox={"fc": "none", "ec": "k", "ls": "--", "pad": 0.2},
-    #             color="none",
-    #             transform=ax.transAxes,
-    #         )
 
 
-def compute_anoms(arr: xr.DataArray) -> xr.DataArray:
-    def remove_enso(arr: xr.DataArray) -> xr.DataArray:
-        mei = xr.open_dataset(Path("~/data/MERRA2/") / "meiv2.nc").MEI
+def animate_3d_array(arr: xr.DataArray, clim: Optional[xr.DataArray] = None):
 
-        def regress_enso():
-            arr_monthly = arr.resample(time="MS").mean()
-            arr_mbi = arr_monthly.rolling(time=2, min_periods=1).mean()
-            return xr.apply_ufunc(
-                lambda x, y: (
-                    np.linalg.pinv(np.stack([x, np.ones_like(x)], axis=-1)) @ y.T
-                )[0],
-                mei.sel(time=arr_mbi.time),
-                arr_mbi.stack(grid=[d for d in map(str, arr_mbi.dims) if d != "time"]),
-                input_core_dims=[["time"], ["time"]],
-                output_core_dims=[[]],
-            ).unstack()
+    fig = plt.figure()
+    contourf_kwargs = {
+        "levels": np.linspace(-18, 18, 10),
+        "yincrease": False,
+        "add_labels": False,
+        "cmap": plt.cm.RdBu_r,
+        "extend": "both",
+        "y": "lev",
+    }
 
-        return arr - (
-            regress_enso() * mei.resample(time=xr.infer_freq(arr.time[:10])).ffill()
+    def setup_animation() -> tuple[plt.Axes, plt.Text, Optional[QuadContourSet]]:
+        fig.clear()
+        xr.zeros_like(arr[0]).plot.contourf(
+            cbar_kwargs={"label": "m/s"}, **contourf_kwargs
         )
-
-    anom = arr.groupby("time.month") - arr.groupby("time.month").mean()
-    anom = remove_enso(anom)
-    anom = xr.apply_ufunc(detrend, anom.transpose(..., "time"))
-    anom.name = arr.name
-    anom.attrs["units"] = arr.attrs.get("units", "")
-    return anom
-
-
-if __name__ == "__main__":
-    uds = xr.open_dataset(UNC)  # .isel(time=slice(14000))
-    u = match_qgpv_grid(uds.U, ["lat", "lev"]).sel(
-        lev=slice(925, 70), lat=slice(15, 75)
-    )
-
-    u_anom = compute_anoms(u).transpose("time", "lev", "lat")
-    eigs, Z, u_ts = xr_dmd(u_anom, 10 * 4, n=0.9)
-    print(eigs.size)
-    stdu = np.abs(u_ts).std("time")  # type: ignore
-    plot_dmd(eigs, Z * stdu, nmodes=3)
-    # print(1.0 / np.abs(eigs) / (1.0 / np.abs(eigs)).sum())
-
-    # recon_noprop = recover_dmd(u_ts, Z, mode=slice(2, None))
-    recon_prop = recover_dmd(u_ts, Z, mode=slice(2))
-    recon = recover_dmd(u_ts, Z, mode=slice(None))
-    recon3 = recover_dmd(u_ts, Z, mode=slice(5))
-    u_anom = u_anom.sel(lev=slice(900, 100))
-    totproj = projmag(recon.values, u_anom.values)
-    print(totproj)
-    # print(
-    #     1
-    #     - projmag(recon_noprop.values.flatten(), u_anom.values.flatten())
-    #     / np.linalg.norm(recon_noprop.values.flatten())
-    # )
-    print(projmag(recon_prop.values, u_anom.values))
-    print(projmag(recon3.values, u_anom.values))
-    # patcorrs = []
-    # patcorrs.append(
-    #     projmag(recon.values.flatten(), u_anom.values.flatten())
-    #     / np.linalg.norm(recon.values.flatten())
-    # )
-    # modes = [0]
-    # modes += [
-    #     m
-    #     for m in eigs.mode.values[1:]
-    #     if ~(np.abs(eigs[m].imag) > 1e-12 and np.abs(eigs[m - 1].imag) > 1e-12)
-    # ]
-    # for i in range(len(modes)):
-    #     # submodes = modes[:i] + modes[i + 1 :]
-    #     submodes = [modes[i]] + (
-    #         []
-    #         if (i == (len(modes) - 1)) or (modes[i + 1] == (modes[i] + 1))
-    #         else [modes[i + 1]]
-    #     )
-    #     recon = recover_dmd(u_ts, Z, mode=submodes)
-    #     patcorrs.append(
-    #         projmag(recon.values.flatten(), u_anom.values.flatten())
-    #         / np.linalg.norm(recon.values.flatten())
-    #     )
-    # print(patcorrs[0], np.array(patcorrs[1:]))
-
-    if ANIMATE:
-        u_ts_low = lanczos_low_pass(u_ts.sel(mode=slice(3)), 1 / 32, window=301)
-        recon = recover_dmd(u_ts_low, Z, mode=slice(3))
-        u_rec = recon.sel(time=slice("2011-11-01", "2012-04-30"))
-        # u_rec = lanczos_low_pass(u_anom, 1 / 32, window=301).sel(
-        #     time=slice("2011-11-01", "2012-04-30")
-        # )
-        u_mean = u.sel(time=slice("2011-11-01", "2012-04-30")).mean("time")
-        levels = np.linspace(-18, 18, 10)
-
-        def setup():
-            plt.gcf().clear()
-            xr.zeros_like(u_rec[0]).plot.contourf(
-                levels=levels,
-                yincrease=False,
-                add_labels=False,
-                cmap=plt.cm.RdBu_r,
-                cbar_kwargs={"label": "m/s"},
-                extend="both",
-            )
-            plt.yscale("log")
-            ax = plt.gca()
-            ax.yaxis.set_major_formatter(plt.ScalarFormatter())
-            ax.yaxis.set_minor_locator(plt.NullLocator())
-            ax.locator_params(axis="y", subs=(1, 2, 3, 5, 7.5))
-            ax.xaxis.set_major_formatter(lambda x, _pos: f"{x:.0f}\u00b0N")
-            # line = ax.axvline(45, c="k", lw=0.75)
-            line = u_mean.plot.contour(
+        plt.yscale("log")
+        ax = plt.gca()
+        ax.yaxis.set_major_formatter(plt.ScalarFormatter())
+        ax.yaxis.set_minor_locator(plt.NullLocator())
+        ax.locator_params(axis="y", subs=(1, 2, 3, 5, 7.5))
+        ax.xaxis.set_major_formatter(lambda x, _pos: f"{x:.0f}\u00b0N")
+        ax.set_ylabel("hPa")
+        tx = ax.set_title("")
+        if clim is not None:
+            latbnds = slice(arr["lat"][0], arr["lat"][-1])
+            levbnds = slice(arr["lev"][0], arr["lev"][-1])
+            cs = clim.sel(lat=latbnds, lev=levbnds).plot.contour(
                 ax=ax,
+                y="lev",
                 add_labels=False,
                 yincrease=False,
                 levels=np.arange(0, 31, 6),
                 colors="k",
             )
-            tx = ax.set_title("")
-            ax.set_ylabel("hPa")
-            return ax, tx, line
+        else:
+            cs = None
+        return ax, tx, cs
 
-        def update(t, ax, tx, line):
-            cs_list = [
-                c
-                for c in ax.get_children()
-                if isinstance(c, PathCollection) and (c not in line.collections)
-            ]
-            for cs in cs_list:
-                cs.remove()
-            cs = u_rec[t].plot.contourf(
-                levels=levels,
-                cmap=plt.cm.RdBu_r,
-                extend="both",
-                yincrease=False,
-                add_labels=False,
-                add_colorbar=False,
-                ax=ax,
-            )
-            # line.draw(fig.canvas.get_renderer())
-            line.changed()
-            tx.set_text(u_rec[t].time.values.astype("<M8[D]"))
-            return ax, tx
+    def update_animation(
+        t: int, ax: plt.Axes, tx: plt.Text, cs: Optional[QuadContourSet]
+    ) -> tuple[plt.Axes, plt.Text]:
+        # remove the old contourf, but not the contour lines (if present)
+        cs_list = [
+            c for c in ax.get_children() if isinstance(c, ContourSet) and (c != cs)
+        ]
+        for c in cs_list:
+            c.remove()
+        # replot
+        arr[t].plot.contourf(ax=ax, add_colorbar=False, **contourf_kwargs)
+        tx.set_text(arr["time"][t].values.astype("<M8[D]"))
+        # trigger redraw
+        if cs is not None:
+            cs.changed()
+        return ax, tx
 
-        fig = plt.figure()
-        ax, tx, line = setup()
-        anim = FuncAnimation(
-            fig,
-            partial(update, ax=ax, tx=tx, line=line),
-            blit=False,
-            frames=range(u_rec.time.size),
-            interval=50,
-            # init_func=setup,
-        )
-        if SAVE:
+    ax, tx, cs = setup_animation()
+    anim = FuncAnimation(
+        fig,
+        partial(update_animation, ax=ax, tx=tx, cs=cs),
+        blit=False,
+        frames=range(arr["time"].size),
+        interval=50,
+    )
+    return fig, anim
+
+
+if __name__ == "__main__":
+
+    save = True
+    animate = False
+    odir = Path(os.environ["HOME"]) / "projects/NAO_DMD/MERRA2_figs/nice_NAO_figs/"
+
+    unc = ROOT / "MERRA2_100.inst6_3d_ana_Np.U_NABAR.19800101_20231231.nc"
+    uds = xr.open_dataset(unc)  # .sel(time=slice("2010-01-01", None))
+    u = match_grid(uds.U, ["lat", "lev"], roll_lon=False).sel(
+        lev=slice(925, 70), lat=slice(15, 75)
+    )
+
+    u_anom = comp_anoms(u).transpose("time", "lev", "lat")
+    eigs, Z, u_ts = xr_dmd(u_anom, 10 * 4, n=0.9)
+    print(f"{eigs.size} modes found")
+
+    if animate:
+        u_ts_low = lanczos_low_pass(u_ts.sel(mode=slice(3)), 1 / (8 * 4), window=301)
+        recon = recover_dmd(u_ts_low, Z, mode=slice(3))
+        timebnds = slice("2011-11-01", "2012-04-30")
+        u_rec = recon.sel(time=timebnds)
+        u_mean = u.sel(time=timebnds).mean("time")
+
+        fig, anim = animate_3d_array(u_rec, u_mean)
+
+        if save:
             writer = PillowWriter(fps=50)
             anim.save(
-                os.environ["HOME"] + "/u_prop3.201111_201205.gif",
+                odir / f"u_prop3.{timebnds.start}_{timebnds.stop}.gif",
                 writer=writer,
                 progress_callback=lambda i, n: (
                     print(f"Saving frame {i+1}/{n}") if i % 50 == 0 else None
                 ),
             )
-        else:
-            plt.show()
     else:
-        if SAVE:
-            plt.savefig(
-                (os.environ["HOME"] + "/projects/CLD_LWA/MERRA2_figs/nice_NAO_figs/")
-                + "MERRA2.u_dmd.2D.1980_2023.png"
-            )
-        else:
-            plt.show()
+        stdu = np.abs(u_ts).std("time")  # type: ignore
+        plot_dmd(eigs, Z * stdu, nmodes=3)
+
+        recon_prop = recover_dmd(u_ts, Z, mode=slice(2))
+        recon = recover_dmd(u_ts, Z, mode=slice(None))
+        recon3 = recover_dmd(u_ts, Z, mode=slice(5))
+        u_anom = u_anom.sel(lev=slice(900, 100))
+        print(f"full reconstruction r={projmag(recon.values, u_anom.values):.2f}")
+        print(
+            "prop mode reconstruction "
+            f"r={projmag(recon_prop.values, u_anom.values):.2f}"
+        )
+        print(f"3 mode reconstruction r={projmag(recon3.values, u_anom.values):.2f}")
+        if save:
+            plt.savefig(odir / "MERRA2.u_dmd.2D.1980_2023.png")
+    if not save:
+        plt.show()

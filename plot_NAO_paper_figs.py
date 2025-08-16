@@ -1,15 +1,5 @@
-from typing import (
-    Iterable,
-    List,
-    Sequence,
-    Tuple,
-    TypedDict,
-    Union,
-    Optional,
-    Dict,
-    Literal,
-)
-from matplotlib.transforms import blended_transform_factory, offset_copy
+from typing import List, Tuple, TypedDict, Union, Optional, Dict
+from matplotlib.transforms import blended_transform_factory
 import xarray as xr
 import numpy as np
 import matplotlib.pyplot as plt
@@ -18,112 +8,55 @@ import matplotlib.path as mpath
 from matplotlib.collections import LineCollection
 from matplotlib.cm import ScalarMappable
 from matplotlib.gridspec import GridSpec
-from matplotlib.patches import Rectangle
 from pathlib import Path
 import os
-import sys
 from cycler import cycler
-from string import ascii_lowercase as alphabet
-from scipy.signal import detrend, stft
+from scipy.signal import stft
 from scipy.stats import gaussian_kde
 from scipy.optimize import curve_fit
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
-from cartopy.mpl.gridliner import LATITUDE_FORMATTER
 from cartopy.mpl.geoaxes import GeoAxes
 from metpy.calc import smooth_n_point
 import warnings
-from shapely.errors import ShapelyDeprecationWarning
+from functools import lru_cache
 from inspect import signature
-from copy import copy
+from shapely.errors import ShapelyDeprecationWarning
 import cmocean
+from utils.xr_tools import Bootstrapper
+from utils.constants import RHO_WATER
+from utils.plot_utils import (
+    label_panels,
+    tufte_range,
+    colorscatter,
+    # svg_savefig,
+)
+from utils.lanczos_filter import lanczos_low_pass
+from calc_nao_budget import llregress
 
-sys.path.extend([os.environ["tools"], os.environ["fawa"]])
-from xr_tools import Bootstrapper
-from constants import RHO_WATER
-from xr_qgpv import match_qgpv_grid
-from plot_ann_budgets import llregress
-from lanczos_filter import lanczos_low_pass
-
-Num = float | int
-
+# data files
 root = Path(os.environ["merra2"])
 regdir = root / "daily/EOFs/regs/UNAO/"
 projdir = root / "6hrly/EOFs/projs/NAO/"
 oprojdir = root / "6hrly/EOFs/projs_old/NAO/"
-PCNC = root / "6hrly/EOFs/MERRA2_100.inst6_3d_ana_Np.UNAO_1D.1980_2023.nc"
-PCOANC = root / "6hrly/EOFs/MERRA2_100.inst6_3d_ana_Np.UNAO_1D.ONDJFMA.1980_2023.nc"
-ATMNC = regdir / "MERRA2_100.tavgD_2d_flx_Nx.UNAO_1D_PRECTOT_ann.1980_2023.nc"
-OCNNC = regdir / "630138.sst.UNAO_1D_SST_ann.1982_2023.nc"
-PHINC = root / "MERRA2_101.const_2d_asm_Nx.PHIS.nc"
+filesuffix = ".ann_DJF_MAM_JJA_SON_ONDJFM.19800101_20231231.nc"
+PCNC = root / f"6hrly/EOFs/MERRA2_100.inst6_3d_ana_Np.UNAO_1D{filesuffix}"
+ATMNC = regdir / "MERRA2_100.tavgD_2d_flx_Nx.UNAO_1D_PRECTOT_ann.19800101_20231231.nc"
+OCNNC = regdir / "630138.sst.UNAO_1D_SST_ann.19820101_20231231.nc"
 SSTNC = root / "daily/SST/630138.sst.oisst-avhrr-v02r01.19820101.nc"
-UNC = root / "6hrly/MERRA2_100.inst6_3d_ana_Np.U_NABAR_VINT.19800101_20231231.nc"
 UPROJNC = (
-    projdir.parent / "MERRA2_100.inst6_3d_ana_Np.U_NABAR_VINT_UNAO_1D.1980_2023.nc"
+    projdir.parent / f"MERRA2_100.inst6_3d_ana_Np.U_NABAR_VINT_UNAO_1D{filesuffix}"
 )
-EPNC = (
-    projdir.parent
-    / "MERRA2_100.inst6_3d_ana_Np.MOM_FLX_NABAR_VINT_UP_UNAO_1D.1980_2023.nc"
+EPNC = projdir.parent / (
+    "MERRA2_100.inst6_3d_ana_Np.MOM_FLX_NABAR_VINT_UP_UNAO_1D" + filesuffix
 )
-FULLPROJNCS = sorted(projdir.glob("*.U_NABAR_VINT_UNAO_1D_PC?PC?.1980_2023.nc"))
-PROJNCS = sorted(oprojdir.glob("LVINT_UP_NABAR_UNAO_1D_PC?PC?.1980_2020.nc"))
-FDBKNCS = sorted(oprojdir.glob("LVINT_UP_NABAR_UNAO_1D_PC?PC?_fdbk.1980_2020.nc"))
-# BCNCS = sorted(projdir.glob("EP_GEO_NABAR_VINT_UP_UNAO_1D_PC?PC?.2005_2019.nc"))
+FULLPROJNCS = sorted(projdir.glob("*.U_NABAR_VINT_UNAO_1D_PC?PC?" + filesuffix))
 MEINC = root / "meiv2.nc"
 
-ODIR = Path(os.environ["HOME"]) / "projects/CLD_LWA/MERRA2_figs/nice_NAO_figs"
-
-MOMVARS = [
-    "EMFC_vint",
-    "dAedt_vint",
-    "diffQ_vint",
-    "EHFC_vint",
-    "diab",
-    "ageo_adj",
-    "bound_corr",
-]
-MOMCLRS = [
-    "k",
-    "tab:blue",
-    "tab:pink",
-    "tab:red",
-    "tab:orange",
-    "tab:brown",
-    "tab:green",
-]
-
-oldsavefig = copy(plt.Figure.savefig)
-
-
-def svg_savefig(self, *args, **kwargs):
-    savepath = args[0]
-    args = args[1:] if len(args) > 1 else tuple()
-    kwargs.pop("format", None)
-    if isinstance(savepath, Path):
-        savepath = savepath.parent / f"svgs/{savepath.stem}.svg"
-    with plt.rc_context({"svg.fonttype": "none"}):
-        oldsavefig(self, savepath, *args, format="svg", **kwargs)
+ODIR = Path(os.environ["HOME"]) / "projects/NAO_DMD/MERRA2_figs/nice_NAO_figs"
 
 
 # plt.Figure.savefig = svg_savefig
-
-
-def label_panels(self: plt.Figure, hpad: float = 0.0, wpad: float = 0.0, **kwargs):
-    kwargs.setdefault("fontsize", 9)
-    kwargs.pop("transform", None)
-    kwargs.setdefault("weight", "bold")
-    kwargs.setdefault("ha", "right")
-    kwargs.setdefault("va", "bottom")
-    labs = []
-    for lab, ax in zip(alphabet, self.axes):
-        labs.append(
-            ax.text(
-                -0.01 - wpad, 1.02 + hpad, lab + ")", transform=ax.transAxes, **kwargs
-            )
-        )
-    return labs
-
-
 plt.Figure.label_panels = label_panels
 
 
@@ -170,7 +103,7 @@ def compute_tau(
 
 
 def compute_autocorr(
-    PC: xr.DataArray, ssns: Iterable[str] = ("ann",), ndays: int = 60
+    PC: xr.DataArray, ssns: Optional[tuple[str]] = None, ndays: int = 60
 ) -> xr.Dataset:
     def xllregress(x, y):
         return xr.apply_ufunc(
@@ -194,13 +127,12 @@ def compute_autocorr(
             output_core_dims=[[]],
         )
 
-    EOFs = get_PC_EOF(ssn=list(ssns))["EOF"].sel(pcrank=[0, 1])
+    if ssns is None:
+        ssns = ("ann",)
+    EOFs = get_PC_EOF(ssn=ssns)["EOF"].sel(pcrank=[0, 1])
     EOFs = EOFs.expand_dims(lag=[0.0])
-    EOFsigns = get_EOF_signs(EOFs.sel(season=ssns))  # [s for s in ssns if s != "JJA"]))
-    # JJA is NOT reversed
-    # if "JJA" in ssns:
-    #     EOFsignJJA = get_EOF_signs(EOFs.sel(season="JJA"), reversed=True)
-    #     EOFsigns = xr.concat([EOFsigns, EOFsignJJA], dim="season")
+    # ssns must be hashable, but sel doesn't like tuples for some reason
+    EOFsigns = get_EOF_signs(EOFs.sel(season=list(ssns)))
     PCs = PC * EOFsigns.drop_vars("lag")
 
     slope_list = []
@@ -238,11 +170,19 @@ def intlabs(y: int, x: int) -> str:
     return rf"EOF {y} $\rightarrow$ EOF {x}"
 
 
-def get_PC_EOF(ssn: Union[str, List[str]] = "ann") -> xr.Dataset:
-    ds1 = xr.open_dataset(PCNC)
-    with xr.open_dataset(PCOANC) as ds:
-        subds = xr.concat([ds1, ds], "season").sel(season=ssn)
-    ds1.close()
+@lru_cache
+def get_PC_EOF(ssn: Union[str, tuple[str]] = "ann") -> xr.Dataset:
+    """returns the relevant pc dataset. ssn must be hashable for LRU.
+    Need LRU so that we don't have too much IO (seg faulting...)"""
+    # even though ssn needs to be hashable for LRU cache, sel
+    # doesn't play well with tuples (which are a hashable sequence)
+    selssn: list[str] | str
+    if isinstance(ssn, tuple):
+        selssn = list(ssn)
+    else:
+        selssn = ssn
+    with xr.open_dataset(PCNC) as ds:
+        subds = ds.sel(season=selssn)
     return subds
 
 
@@ -323,109 +263,6 @@ def setup_proj_budg_arr(plotvars: List[str], titles: List[str]):
         outds["EMFC"] *= 4 / 9
         plot_arr = outds[plotvars].to_array("variable").assign_coords(variable=titles)
     return plot_arr
-
-
-def setup_proj_mom_budg_arr(
-    plotvars: List[str], titles: List[str], scale_m: bool = False
-) -> xr.DataArray:
-    outds: xr.Dataset = xr.open_mfdataset(
-        PROJNCS,
-        preprocess=add_pcrank,
-        concat_dim="pcrank",
-        decode_times=False,
-        combine="nested",
-    )
-
-    # outds["reconst"] += outds.ageo_adj
-
-    plot_arr = outds[plotvars].to_array("variable").assign_coords(variable=titles)
-    return plot_arr
-
-
-def setup_u_prop_comp(lag_width: int = 150, toldays: int = 80) -> xr.DataArray:
-    def remove_enso(arr: xr.DataArray) -> xr.DataArray:
-        with xr.open_dataset(MEINC) as ds:
-            mei = ds.MEI
-
-        def regress_enso():
-            arr_monthly = arr.resample(time="MS").mean()
-            arr_mbi = arr_monthly.rolling(time=2, min_periods=1).mean()
-            return xr.apply_ufunc(
-                lambda x, y: (
-                    np.linalg.pinv(np.stack([x, np.ones_like(x)], axis=-1)) @ y.T
-                )[0],
-                mei.sel(time=arr_mbi.time),
-                arr_mbi,
-                input_core_dims=[["time"], ["time"]],
-                output_core_dims=[[]],
-            )
-
-        return arr - (
-            regress_enso() * mei.resample(time=xr.infer_freq(arr.time[:10])).ffill()
-        )
-
-    def get_comp_times(arr, t, width=lag_width):
-        lags = np.arange(-width, width + 0.25, 0.25)
-        dt = np.timedelta64(width, "D")
-        return (
-            arr.sel(time=slice(np.datetime64(t) - dt, np.datetime64(t) + dt))
-            .assign_coords(time=lags)
-            .rename(time="lag")
-            .expand_dims(ctime=[t.astype("<M8[ns]")])
-        )
-
-    with xr.open_dataset(UNC) as ds:
-        u = ds["U"]
-    u_anom = u.groupby("time.month") - u.groupby("time.month").mean()
-    u_anom = remove_enso(u_anom)
-    u_detrend: xr.DataArray = xr.apply_ufunc(detrend, u_anom.transpose(..., "time"))
-    u_anomNH = u_detrend.transpose("time", ...).sel(lat=slice(10, 80))
-    u_anom_lp = lanczos_low_pass(u_anomNH, 1 / 40, 1001)
-    eof1 = get_PC_EOF()["EOF"].sel(pcrank=0)
-    eof1max = eof1[eof1.argmax()]["lat"].values
-    up = u_anom_lp.isel(time=slice(4 * lag_width, -4 * lag_width)).sel(
-        lat=eof1max, method="nearest"
-    )
-    ssup = up.where(
-        # up > up.quantile(0.75),
-        up > u_anomNH.sel(lat=eof1max, method="nearest").std(),
-        drop=True,
-    )
-    ssup_list: List[xr.DataArray] = np.split(  # type: ignore
-        ssup,
-        np.where(ssup["time"].diff("time").values > np.timedelta64(50, "D"))[0] + 1,
-    )
-    allptimes: List[np.datetime64] = [
-        # subssup.time.values[subssup.argmax()].astype("<M8[h]")
-        subssup.time.values[subssup.size // 2].astype("<M8[h]")
-        for subssup in ssup_list
-        if subssup.time[-1] - subssup.time[0] > np.timedelta64(3, "D")
-    ]
-
-    filt_times: List[np.datetime64] = [allptimes[0].astype("<M8[h]")]
-    for t in allptimes[1:]:
-        # if (
-        #     up.sel(time=t)
-        #     >= up.sel(
-        #         time=slice(
-        #             t - np.timedelta64(toldays, "D"), t + np.timedelta64(toldays, "D")
-        #         )
-        #     )
-        # ).all():
-        if t - filt_times[-1] > np.timedelta64(toldays, "D"):
-            filt_times.append(t.astype("<M8[h]"))
-        # else:
-        # if up.sel(time=t) > up.sel(time=filt_times[-1]):
-        #     filt_times[-1] = t.astype("<M8[h]")
-    # filt_times = allptimes
-    print(np.diff(np.array(filt_times)).astype("timedelta64[D]").max())
-    print(np.diff(np.array(filt_times)).astype("timedelta64[D]").min())
-    u_comp = xr.concat([get_comp_times(u_anom_lp, t) for t in filt_times], dim="ctime")
-    u_comp.lag.attrs["units"] = "days"
-    u_comp.attrs["units"] = "m.s-1"
-    print(f"{u_comp.ctime.size} composite times")
-
-    return u_comp
 
 
 def setup_complex_trajs(lfreq: float = 1 / 160) -> List[np.ndarray]:
@@ -576,333 +413,6 @@ def plot_proj_budg(save: bool = False, mask_insig: bool = False):
         return
 
 
-def plot_proj_mom_budg(save: bool = False, mask_insig: bool = False):
-    plotvars = MOMVARS + ["reconst"]
-    titles = [f"m$_{{{s}}}$" for s in ["up", "A", "bt", "bc", "db", "ag", "zc"]] + [
-        r"$\Sigma$m"
-    ]
-    colors = MOMCLRS + ["k"]
-    lss = ["-", "--", "-", "-", "-", "-", "-", "--"]
-    lws = [4.0] + len(colors[1:]) * [3.0]
-    mpl.rcParams.update({"axes.prop_cycle": cycler(color=colors, lw=lws, ls=lss)})
-    if save:
-        mpl.use("Agg")
-        mpl.rcParams.update({"figure.dpi": 300.0})
-
-    plot_arr = setup_proj_mom_budg_arr(plotvars, titles)
-    line_arr = plot_arr.sel(season="ann", pcrank=["PC1PC1", "PC2PC2"]).assign_coords(
-        pcrank=["EOF 1", "EOF 2"]
-    )
-    if mask_insig:
-        rng_arr = setup_proj_mom_budg_arr(
-            [v + "_rng" for v in plotvars[:-1]], titles[:-1]
-        )
-        rline_arr = rng_arr.sel(
-            season="ann", pcrank=["PC1PC1", "PC2PC2"]
-        ).assign_coords(pcrank=["EOF 1", "EOF 2"])
-
-        mask = (rline_arr.sel(bsq=0.95) > 0) & (rline_arr.sel(bsq=0.05) < 0)
-        mask = xr.concat(
-            [mask, xr.zeros_like(line_arr.isel(variable=-1))], dim="variable"
-        ).astype("bool")
-    else:
-        mask = xr.zeros_like(line_arr).astype("bool")
-
-    grid = line_arr.where(~mask).plot(
-        x="lag",
-        hue="variable",
-        col="pcrank",
-        xlim=(-30.0, 30.0),
-        figsize=(6.5, 4),
-        add_legend=False,
-        zorder=100,
-    )
-    grid.fig.legend(
-        handles=grid._mappables[-1],
-        labels=grid._hue_var.values.tolist(),
-        loc="lower center",
-        ncol=4,
-    )
-    grid.set_titles(r"{value}")
-    grid.set_ylabels("m/s/day")
-    grid.set_xlabels("lag (days)")
-    axs = grid.axs if int(xr.__version__.split(".")[0]) > 0 else grid.axes
-    for ax, coords, lab in zip(axs.flatten(), grid.name_dicts.flatten(), alphabet):
-        ax.text(-0.05, 1.02, f"{lab})", transform=ax.transAxes)
-        ax.axhline(0.0, c="k", lw=0.75)
-        ax.grid(ls=":")
-        if mask_insig:
-            for t, lw in zip(titles[:-1], lws):
-                line_arr.where(mask).sel(variable=t, **coords).plot(
-                    ax=ax,
-                    x="lag",
-                    xlim=(-30.0, 30.0),
-                    add_legend=False,
-                    _labels=False,
-                    lw=lw / 3.0,
-                )
-    grid.fig.tight_layout()
-    plt.subplots_adjust(bottom=0.28)
-    if save:
-        grid.fig.savefig(ODIR / "UNAO_projs_1D_mom_budg.png")
-    else:
-        return
-
-
-def plot_proj_cross_mom_budg(
-    quadday: float = 35,
-    save: bool = False,
-    mask_insig: bool = False,
-    ndays: float = 75,
-):
-    plotvars = MOMVARS + ["reconst"]
-    titles = [f"m$_{{{s}}}$" for s in ["up", "A", "bt", "bc", "db", "ag", "zc"]] + [
-        r"$\Sigma$m"
-    ]
-    colors = MOMCLRS + ["k"]
-    lss = ["-", "--", "-", "-", "-", "-", "-", "--"]
-    lws = [4.0] + len(colors[1:]) * [3.0]
-    mpl.rcParams.update({"axes.prop_cycle": cycler(color=colors, lw=lws, ls=lss)})
-    if save:
-        mpl.use("Agg")
-        mpl.rcParams.update({"figure.dpi": 300.0})
-
-    plot_arr = setup_proj_mom_budg_arr(plotvars, titles)
-    line_arr = plot_arr.sel(season="ann", pcrank=["PC1PC2", "PC2PC1"]).assign_coords(
-        pcrank=[intlabs(2, 1), intlabs(1, 2)]
-    )
-    if mask_insig:
-        rng_arr = setup_proj_mom_budg_arr(
-            [v + "_rng" for v in plotvars[:-1]], titles[:-1]
-        )
-        rline_arr = rng_arr.sel(
-            season="ann", pcrank=["PC1PC2", "PC2PC1"]
-        ).assign_coords(pcrank=[intlabs(2, 1), intlabs(1, 2)])
-
-        mask = (rline_arr.sel(bsq=0.95) > 0) & (rline_arr.sel(bsq=0.05) < 0)
-        mask = xr.concat(
-            [mask, xr.zeros_like(line_arr.isel(variable=-1))], dim="variable"
-        ).astype("bool")
-    else:
-        mask = xr.zeros_like(line_arr).astype("bool")
-
-    grid = line_arr.where(~mask).plot(
-        x="lag",
-        hue="variable",
-        row="pcrank",
-        xlim=(-ndays, ndays),
-        ylim=(-3.5, 3.5),
-        figsize=(6.5, 8.5),
-        add_legend=False,
-        zorder=100,
-    )
-    grid.fig.legend(
-        handles=grid._mappables[-1],
-        labels=grid._hue_var.values.tolist(),
-        loc="lower center",
-        ncol=(len(MOMVARS) + 1) // 2 + (len(MOMVARS) + 1) % 2,
-    )
-    grid.set_titles(r"{value}")
-    grid.set_ylabels("m/s/day")
-    grid.set_xlabels("lag (days)")
-    # xarray switched to date-based convention when deprecating name axes
-    axs = grid.axs if int(xr.__version__.split(".")[0]) > 0 else grid.axes
-    for ax, coords, lab in zip(axs.flatten(), grid.name_dicts.flatten(), alphabet):
-        ax.text(-0.07, 1.03, f"{lab})", transform=ax.transAxes)
-        ax.axhline(0.0, c="k", lw=0.75)
-        ax.grid(ls=":")
-        ymin, ymax = ax.get_ylim()
-        pclab = coords["pcrank"]
-        rhs = np.array([ndays, quadday, quadday, ndays])
-        bot = [0.0, 0.0, ymin, ymin]
-        top = [0.0, 0.0, ymax, ymax]
-        ax.fill(
-            -1.0 * rhs,
-            bot if pclab == intlabs(2, 1) else top,
-            rhs,
-            bot if pclab == intlabs(2, 1) else top,
-            [-quadday, quadday, quadday, -quadday],
-            top if pclab == intlabs(2, 1) else bot,
-            color="grey",
-            alpha=0.3,
-            ec=None,
-        )
-        ax.text(
-            0.55,
-            0.98,
-            f"{pclab[-5:].replace(' ','')} leads",
-            transform=ax.transAxes,
-            ha="left",
-            va="top",
-        )
-        ax.axvline(0.0, c="k", lw=0.75)
-        ax.set_ylim(ymin, ymax)
-        if mask_insig:
-            for t, lw in zip(titles[:-1], lws):
-                line_arr.where(mask).sel(variable=t, **coords).plot(
-                    ax=ax,
-                    x="lag",
-                    xlim=(-ndays, ndays),
-                    ylim=(-3.5, 3.5),
-                    add_legend=False,
-                    _labels=False,
-                    lw=lw / 3.0,
-                )
-
-    # axs[0, 0].locator_params("x", nbins=7)
-    axs[0, 0].set_xticks(np.arange(-2 * quadday, 2 * quadday + 1, quadday))
-    plt.subplots_adjust(left=0.09, bottom=0.13, right=0.97)
-    if save:
-        grid.fig.savefig(ODIR / "UNAO_projs_1D_mom_budg_cross.png")
-    else:
-        return
-
-
-def plot_proj_diab_budg(
-    save: bool = False,
-    mode: Literal["normal", "cross_EOF", "all"] = "normal",
-    mask_insig: bool = False,
-):
-    basevars = ["QMST_Ae_vint", "QRL_CRE_Ae_vint", "QRL_CLR_Ae_vint"]
-    basetitles = [r"$\mathrm{m}_{LH}$", r"$\mathrm{m}_{LWCRE}$", r"$\mathrm{m}_{LWCS}$"]
-
-    if mode != "normal":
-        plotvars = ["diab"] + basevars + ["QRS_CRE_Ae_vint", "QRS_CLR_Ae_vint"]
-        titles = (
-            [r"$\mathrm{m}_{db}$"]
-            + basetitles
-            + [r"$\mathrm{m}_{SWCRE}$", r"$\mathrm{m}_{SWCS}$"]
-        )
-        colors = [
-            "tab:orange",
-            "tab:cyan",
-            "tab:grey",
-            "tab:purple",
-            "tab:olive",
-            "tab:green",
-        ]
-        lss = 6 * ["-"]
-        lws = 6 * [4.0]
-        ndays = 30
-        if mode == "cross_EOF":
-            plotvars = plotvars[:-2]
-            titles = titles[:-2]
-            colors = colors[:-2]
-            lss = lss[:-2]
-            lws = lws[:-2]
-            ndays = 75
-    else:
-        plotvars = ["diab"] + [
-            v
-            for bv in basevars
-            for v in [bv, bv.replace("Ae", "AeLp"), bv.replace("Ae", "AeLm")]
-        ]
-        titles = ["m$_{db}$"] + [
-            t for bt in basetitles for t in [bt, bt[:-1] + "^{S}$", bt[:-1] + "^{N}$"]
-        ]
-        colors = (
-            ["tab:orange"] + 3 * ["tab:cyan"] + 3 * ["tab:grey"] + 3 * ["tab:purple"]
-        )
-        lss = ["-"] + 3 * ["-", "--", ":"]
-        lws = [4.0] + 3 * [4.0, 3.0, 3.0]
-        ndays = 30
-    mpl.rcParams.update({"axes.prop_cycle": cycler(color=colors, lw=lws, ls=lss)})
-    if save:
-        mpl.use("Agg")
-        mpl.rcParams.update({"figure.dpi": 300.0})
-
-    plot_arr = setup_proj_mom_budg_arr(plotvars, titles)
-    plotpcs = ["PC1PC2", "PC2PC1"] if mode == "cross_EOF" else ["PC1PC1", "PC2PC2"]
-    pclabs = (
-        [intlabs(2, 1), intlabs(1, 2)] if mode == "cross_EOF" else ["EOF 1", "EOF 2"]
-    )
-    line_arr = plot_arr.sel(season="ann", pcrank=plotpcs).assign_coords(pcrank=pclabs)
-
-    if mask_insig:
-        rng_arr = setup_proj_mom_budg_arr([v + "_rng" for v in plotvars], titles)
-        rline_arr = rng_arr.sel(season="ann", pcrank=plotpcs).assign_coords(
-            pcrank=pclabs
-        )
-        mask = (rline_arr.sel(bsq=0.95) > 0) & (rline_arr.sel(bsq=0.05) < 0)
-    else:
-        mask = xr.zeros_like(line_arr).astype("bool")
-
-    grid = line_arr.where(~mask).plot(
-        x="lag",
-        hue="variable",
-        xlim=(-ndays, ndays),
-        figsize=(6.5, 7.25 if mode == "cross_EOF" else 4.25),
-        add_legend=False,
-        zorder=100,
-        **{"row" if mode == "cross_EOF" else "col": "pcrank"},  # type: ignore
-    )
-    grid.fig.legend(
-        handles=grid._mappables[-1],
-        labels=grid._hue_var.values.tolist(),
-        loc="lower center",
-        ncol=5 if mode == "normal" else len(plotvars),
-    )
-    grid.set_titles(r"{value}")
-    grid.set_ylabels("m/s/day")
-    grid.set_xlabels("lag (days)")
-    axs = grid.axs if int(xr.__version__.split(".")[0]) > 0 else grid.axes
-    for ax, coords, lab in zip(axs.flatten(), grid.name_dicts.flatten(), alphabet):
-        ax.text(-0.05, 1.02, f"{lab})", transform=ax.transAxes)
-        ax.axhline(0.0, c="k", lw=0.75)
-        ax.grid(ls=":")
-        if mode == "cross_EOF":
-            quadday = 35
-            ymin, ymax = ax.get_ylim()
-            pclab = coords["pcrank"]
-            rhs = np.array([ndays, quadday, quadday, ndays])
-            bot = [0.0, 0.0, ymin, ymin]
-            top = [0.0, 0.0, ymax, ymax]
-            ax.fill(
-                -1.0 * rhs,
-                bot if pclab == intlabs(2, 1) else top,
-                rhs,
-                bot if pclab == intlabs(2, 1) else top,
-                [-quadday, quadday, quadday, -quadday],
-                top if pclab == intlabs(2, 1) else bot,
-                color="grey",
-                alpha=0.3,
-                ec=None,
-            )
-            ax.text(
-                0.52,
-                0.98,
-                f"{pclab[-5:]} leads",
-                transform=ax.transAxes,
-                ha="left",
-                va="top",
-                zorder=101,
-            )
-            ax.set_ylim(ymin, ymax)
-            ax.set_xticks(np.arange(-2 * quadday, 2 * quadday + 1, quadday))
-        else:
-            ax.locator_params("x", nbins=6)
-        if mask_insig:
-            for t, ls, lw in zip(titles, lss, lws):
-                if ls == "-":
-                    mask_arr = line_arr
-                else:
-                    mask_arr = line_arr.where(mask)
-                mask_arr.sel(variable=t, **coords).plot(
-                    ax=ax,
-                    x="lag",
-                    xlim=(-ndays, ndays),
-                    add_legend=False,
-                    _labels=False,
-                    lw=lw / 3.0,
-                )
-    grid.fig.tight_layout()
-    plt.subplots_adjust(bottom=0.12 if mode == "cross_EOF" else 0.28)
-    if save:
-        grid.fig.savefig(ODIR / f"UNAO_projs_1D_diab_budg_{mode}.png")
-    else:
-        return
-
-
 def plot_regs(save: bool = False, mask_insig: bool = False):
 
     def pad_zero(arr: np.ndarray) -> np.ndarray:
@@ -962,7 +472,7 @@ def plot_regs(save: bool = False, mask_insig: bool = False):
     )
     vars = ["TLML", "SLP", "PRECTOT", "sst"]
     ax: GeoAxes
-    for ax, var, lab in zip(axs.flatten(), vars, alphabet):
+    for ax, var in zip(axs.flatten(), vars):
         subds = atmds if var != "sst" else ocnds
         if var == "sst":
             ax.add_feature(cfeature.LAND, fc="gray", ec="none")
@@ -976,6 +486,10 @@ def plot_regs(save: bool = False, mask_insig: bool = False):
         else:
             sigpts = xr.ones_like(subds[var], "bool")
         cbar_kwargs.update({"label": subds[var].attrs["units"]})
+
+        ax.set_extent([lonmin, lonmax, latmin, latmax], crs=ccrs.PlateCarree())
+        ax.spines["geo"].set_linewidth(1)
+        ax.set_boundary(bord_poly, transform=ccrs.PlateCarree())
 
         cs = (
             subds[var]
@@ -1020,27 +534,17 @@ def plot_regs(save: bool = False, mask_insig: bool = False):
             linewidths=1.5,
             **plt_kwargs,
         )
-        ax.set_boundary(bord_poly, transform=ccrs.PlateCarree())
-        ax.spines["geo"].set_linewidth(1)
         ax.set_title(titles[var])
-        ax.text(
-            0.01, 0.98, f"{lab})", transform=ax.transAxes, fontsize=9, weight="bold"
-        )
-        ax.set_extent([lonmin, lonmax, latmin, latmax], crs=ccrs.PlateCarree())
 
+    lbls = fig.label_panels(fontsize=9, weight="bold")
+    # don't label the colorbars
+    for lbl in lbls[4:]:
+        lbl.remove()
     fig.tight_layout()
     if saving:
         fig.savefig(ODIR / "UNAO_regs_2D.png")
     else:
         return
-
-
-def colorscatter(self: plt.Axes, x: np.ndarray, y: np.ndarray, **kwargs):
-    xy = np.vstack([x, y])
-    zz = gaussian_kde(xy)(xy)
-    idx = zz.argsort()
-    kwargs.setdefault("s", 10)
-    return self.scatter(x[idx], y[idx], c=zz[idx], **kwargs)
 
 
 def plot_tau(pltcut: float = 1 / 5, save: bool = False):
@@ -1308,98 +812,6 @@ def compute_cross_EOF(
     return B
 
 
-def tufte_range(
-    xticks: Sequence[Num],
-    yticks: Sequence[Num],
-    ax: Optional[plt.Axes] = None,
-    x_up: bool = False,
-    axpad: Num = 6,
-    aspect: float = 1.0,
-    grid: bool = False,
-):
-    if ax is None:
-        ax = plt.gca()
-    fig = ax.get_figure(root=True)
-    if fig is None:
-        fig = plt.gcf()
-    figw, figh = fig.get_size_inches()
-
-    xmin, xmax = xticks[:: len(xticks) - 1]
-    ymin, ymax = yticks[:: len(yticks) - 1]
-    ax.set_xlim(xmin, xmax)
-    ax.set_ylim(ymin, ymax)
-    width = xmax - xmin
-    height = ymax - ymin
-    if ax.get_yscale() == "log":
-        height = np.log10(ymax) - np.log10(ymin)
-    if ax.get_xscale() == "log":
-        width = np.log10(ymax) - np.log10(ymin)
-    ax.set_aspect(width / height * aspect)
-
-    def shift_transform(x: Num, y: Num, dx: Num, dy: Num) -> tuple[float, float]:
-        if aspect < 1.0:
-            dy /= aspect
-        else:
-            dx *= aspect
-        if figh > figw:
-            dy *= figh / figw
-        else:
-            dx *= figw / figh
-        shift_dxdy = (
-            offset_copy(ax.transData, fig, dx, dy, units="points")
-            + ax.transData.inverted()
-        )
-        return shift_dxdy.transform((x, y)).tolist()
-
-    left, bot = shift_transform(xmin, ymin, -axpad, -(2 if x_up else axpad))
-    right, top = shift_transform(xmax, ymax, 2, (axpad if x_up else 2))
-
-    ax.set_xlim(left, right)
-    ax.set_ylim(bot, top)
-
-    patch_left, patch_bot = shift_transform(xmin, ymin, -1, -1)
-    patch_right, patch_top = shift_transform(xmax, ymax, 1, 1)
-    ax.add_patch(
-        Rectangle(
-            (patch_left, patch_bot),
-            patch_right - patch_left,
-            patch_top - patch_bot,
-            ec="none",
-            fc="gray",
-            alpha=0.07,
-            transform=ax.transData,
-        )
-    )
-    tick_params = {"direction": "inout", "length": 6, "top": True, "right": True}
-    for bnds, loc in [
-        ((xmin, xmax), "right"),
-        ((ymin, ymax), "bottom" if x_up else "top"),
-    ]:
-        if (bnds[0] < 0) and (bnds[1] > 0):
-            ax.spines[loc].set_position(("data", 0))
-            if grid:
-                tick_params.update({loc: False})
-        else:
-            ax.spines[loc].set_visible(False)
-            tick_params.update({loc: False})
-    if x_up:
-        tick_params.update({"labelbottom": False, "labeltop": True})
-
-    ax.tick_params(**tick_params)  # type: ignore
-    ax.spines["left"].set_bounds(ymin, ymax)
-    ax.spines["right"].set_bounds(ymin, ymax)
-    ax.spines["top"].set_bounds(xmin, xmax)
-    ax.spines["bottom"].set_bounds(xmin, xmax)
-
-    ax.set_xticks(xticks)
-    ax.set_yticks(yticks)
-    if grid:
-        ygrid = np.array(yticks[1:-1])[~np.isclose(yticks[1:-1], 0)]
-        xgrid = np.array(xticks[1:-1])[~np.isclose(xticks[1:-1], 0)]
-        ax.hlines(ygrid, patch_left, patch_right, colors="w", lw=0.75)
-        ax.vlines(xgrid, patch_bot, patch_top, colors="w", lw=0.75)
-
-
 def make_autocorr_plots(
     seasonal=False,
     ndays=50,
@@ -1410,7 +822,7 @@ def make_autocorr_plots(
     legkwargs: Optional[Dict] = None,
 ):
     # ssns = ["ann"] if not seasonal else ["DJF", "MAM", "JJA", "SON"]
-    ssns = ["ann"] if not seasonal else ["ONDJFM"]
+    ssns = ("ann",) if not seasonal else ("ONDJFM",)
     if not seasonal:
         save = False
     pcds = get_PC_EOF(ssn=ssns)
@@ -1546,126 +958,6 @@ def make_autocorr_plots(
             return
 
 
-def plot_u_comp(qday: int = 4, save: bool = False):
-    def regslope(y: np.ndarray, x: np.ndarray) -> np.ndarray:
-        return np.dot(x, y) / np.dot(x, x)
-
-    u_comp_all = setup_u_prop_comp()
-    u_comp = u_comp_all.mean("ctime")
-    bds = compute_cross_EOF()
-    EOFs = get_PC_EOF().EOF.sel(pcrank=[0, 1])
-    omega = bds["omega"].values.tolist()
-
-    EOF_shift = EOFs.sel(pcrank=0)
-    EOF_pulse = EOFs.sel(pcrank=1)
-    lamimag = 2 * np.pi / omega
-    u_comp_matched = match_qgpv_grid(u_comp, ["lat"]).sel(lat=EOFs.lat)
-    u0 = u_comp_matched.sel(lag=0)
-    u1 = u_comp_matched.sel(lag=qday, method="nearest")
-    Zpulse = EOF_pulse.copy()
-    Zshift = EOF_shift.copy()
-    Zpulse /= np.linalg.norm(Zpulse.values)
-    Zshift /= np.linalg.norm(Zshift.values)
-    t = u_comp.lag
-    c1 = regslope(u0.values, Zshift.values)
-    c2 = regslope(
-        u1.values + c1 * Zshift.values * np.cos(lamimag * qday),
-        Zpulse.values * np.sin(lamimag * qday),
-    )
-    u_recon = c1 * Zshift * np.cos(lamimag * t) + c2 * Zpulse * np.sin(lamimag * t)
-
-    dpi = 100
-    if save:
-        mpl.use("Agg")
-        dpi = 300
-
-    mpl.rcParams.update({"figure.dpi": dpi})
-
-    cos_lat = np.cos(np.radians(u_comp_matched.lat))
-    cs = (u_comp_matched * cos_lat).plot(
-        x="lag",
-        y="lat",
-        vmax=1,
-        center=0,
-        figsize=(6.5, 4.5),
-        cbar_kwargs=dict(orientation="horizontal", aspect=35, label="m/s"),
-    )
-    ax = cs.axes
-    (u_recon * cos_lat).plot.contour(
-        x="lag",
-        y="lat",
-        ax=ax,
-        add_labels=False,
-        colors="k",
-        levels=np.arange(-4, 5, 2),
-        linewidths=0.75,
-    )
-    (u_recon * cos_lat).plot.contour(
-        x="lag",
-        y="lat",
-        ax=ax,
-        add_labels=False,
-        colors="k",
-        levels=[-100, 0, 100],
-        linewidths=1.5,
-    )
-    ax.yaxis.set_major_formatter(LATITUDE_FORMATTER)
-    ax.set_ylabel("")
-    ax.set_title("")
-    # plt.subplots_adjust(bottom=0.15)
-    plt.tight_layout()
-    if save:
-        plt.gcf().savefig(ODIR / "UNAO_1D_prop_comp.png")
-    else:
-        return
-
-
-def plot_u_comp_npnl(npanels: int = 12, start=51, save=False):
-    u_comp = setup_u_prop_comp()
-    u_sub = u_comp.isel(ctime=slice(-start, -start + npanels))
-    u_sub.lag.attrs["units"] = "days"
-    days_apart = u_sub.ctime.diff("ctime").values.astype("timedelta64[D]")
-
-    dpi = 100
-    if save:
-        mpl.use("Agg")
-        dpi = 300
-    mpl.rcParams.update({"font.size": 8, "figure.dpi": dpi})
-    grid = (u_sub * np.cos(np.radians(u_comp.lat))).plot(
-        x="lag",
-        y="lat",
-        figsize=(6.5, 9),
-        center=0,
-        robust=True,
-        row="ctime",
-        col_wrap=2,
-        sharex=True,
-        sharey=True,
-        cbar_kwargs={
-            "location": "bottom",
-            "aspect": 40,
-            "fraction": 0.04,
-            "label": "m/s",
-        },
-    )
-    for i, ax in enumerate(grid.axs.flatten()):
-        ax.yaxis.set_major_formatter(LATITUDE_FORMATTER)
-        ax.axhline(45, c="k", lw=0.75)
-        ax.axvline(0, c="k", lw=0.75)
-        ax.tick_params(axis="x", rotation=45)
-        ax.locator_params(axis="y", nbins=5)
-        if i > 0:
-            ax.set_title(f"+{days_apart[i-1]}")
-        else:
-            ax.set_title(f"{u_comp.ctime[-start].values.astype('<M8[h]')}")
-    grid.set_ylabels("")
-    grid.fig.subplots_adjust(bottom=0.17)
-    if save:
-        grid.fig.savefig(ODIR / "UNAO_1D_prop_comp_npnl.png")
-    else:
-        return
-
-
 def plot_autocorr_trajs(mask_insig: bool = False, save: bool = False):
     trajs = setup_complex_trajs()
     x = np.angle(np.concatenate(trajs), deg=True)
@@ -1769,18 +1061,12 @@ if __name__ == "__main__":
     # saving = True
     saving = False
 
+    # cannot run all funcs simultaneously, seg faults if other funcs run prior...
     # plot_tau(save=saving)
     # plot_proj_budg(save=saving, mask_insig=True)
-    # plot_proj_mom_budg(save=saving, mask_insig=False)
-    # plot_proj_cross_mom_budg(save=saving, mask_insig=True)
-    # plot_proj_diab_budg(save=saving, mode="normal", mask_insig=False)
-    # plot_proj_diab_budg(save=saving, mode="cross_EOF", mask_insig=True)
-    # plot_proj_diab_budg(save=saving, mode="all", mask_insig=True)
-    plot_regs(save=saving, mask_insig=False)
-    # compute_cross_EOF(make_figs=False, return_range=True, daily=False, cross_fdbk=False)
+    # plot_regs(save=saving, mask_insig=False)
+    compute_cross_EOF(make_figs=False, return_range=True, cross_fdbk=True)
     # make_autocorr_plots(seasonal=True, mask_insig=True, save=saving)
-    # plot_u_comp(save=saving)
-    # plot_u_comp_npnl(save=saving)
     # plot_autocorr_trajs(mask_insig=True, save=saving)
 
     if not saving:
