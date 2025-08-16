@@ -6,3 +6,7 @@
 MERRA2_figs
 .ipynb_checkpoints
 *.script
+.vscode
+.flake8
+mypy.ini
+.dmypy.json

@@ -806,7 +806,7 @@ def xstft(arr: xr.DataArray, **stft_kwargs: Optional[dict]) -> xr.DataArray:
         arr.transpose(..., "time").values, *(plb, pub), padding=boundary
     )
     freqs = hann_stft.f
-    coords = {d: arr[d] for d in arr.dims if d != "time"}
+    coords = {d: arr[d].values for d in arr.dims if d != "time"}
     coords["freq"] = freqs
     coords["window"] = np.arange(Farr.shape[-1])
     return xr.DataArray(Farr, dims=list(coords), coords=coords)
