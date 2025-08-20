@@ -1,8 +1,8 @@
+#!/usr/bin/env python
 # coding: utf-8
 from pathlib import Path
 import numpy as np
 import xarray as xr
-import os
 import matplotlib.pyplot as plt
 from matplotlib.contour import ContourSet, QuadContourSet
 from matplotlib.animation import FuncAnimation, PillowWriter
@@ -15,13 +15,14 @@ from utils.lanczos_filter import lanczos_low_pass
 from utils.calc_emfc import match_grid
 from functools import lru_cache
 
-ROOT = Path(os.environ["merra2"]) / "6hrly"
+CODEDIR = Path(__file__).parent
+ROOT = CODEDIR.parent / "data/6hrly"
 
 
 @lru_cache
 def build_z1z2() -> tuple[xr.DataArray, xr.DataArray]:
     with xr.open_dataset(
-        ROOT / "EOFs/MERRA2_100.inst6_3d_ana_Np.UNAO_2D.1980_2023.nc"
+        ROOT / "EOFs/MERRA2_100.inst6_3d_ana_Np.UNAO_2D.ann.19800101_20231231.nc"
     ) as ds:
         EOFs = ds["EOF"].sel(season="ann", lev=slice(900, 100))
     EOFs /= EOFs.stack(grid=["lev", "lat"]).reduce(np.linalg.norm, "grid").unstack()
@@ -196,7 +197,8 @@ if __name__ == "__main__":
 
     save = True
     animate = False
-    odir = Path(os.environ["HOME"]) / "projects/NAO_DMD/MERRA2_figs/nice_NAO_figs/"
+    odir = CODEDIR.parent / "results/paper_NAO_figs/"
+    odir.mkdir(exist_ok=True)
 
     unc = ROOT / "MERRA2_100.inst6_3d_ana_Np.U_NABAR.19800101_20231231.nc"
     uds = xr.open_dataset(unc)  # .sel(time=slice("2010-01-01", None))

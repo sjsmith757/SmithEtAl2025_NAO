@@ -1,12 +1,16 @@
+#!/usr/bin/env python
+# coding: utf-8
 from typing import Mapping, Optional, Hashable, Any, TypedDict
 import warnings
 import numpy as np
 import xarray as xr
 from scipy import signal
-import os
+from pathlib import Path
 import cftime
 
-MEINC = os.environ["merra2"] + "/meiv2.nc"
+CODEDIR = Path(__file__).parent
+DATADIR = CODEDIR.parent / "data"
+MEINC = DATADIR / "meiv2.nc"
 
 
 def comp_anoms(arr: xr.DataArray, keep_enso: bool = False) -> xr.DataArray:
@@ -213,10 +217,10 @@ def expand_subset(
 
 if __name__ == "__main__":
     import logging
-    from pathlib import Path
     import time as tm
     from utils.xr_tools import sel_season
     from utils.calc_emfc import match_grid
+    from argparse import ArgumentParser
 
     # May want to add VINT NAM/SAM for validation
     # var specifies type of dataset (filename)
@@ -228,7 +232,7 @@ if __name__ == "__main__":
         units: str
         freq: str
         subset: Mapping[Hashable, slice | int]
-        file: str | Path
+        file: Optional[str | Path]
 
     mode_atts: dict[ModeAttrs] = {
         "UNAO": {
@@ -236,8 +240,7 @@ if __name__ == "__main__":
             "units": "m/s",
             "freq": "6hrly",
             "subset": {"lat": slice(20.0, 70.0)},
-            # "file": "MERRA2_100.inst6_3d_ana_Np.U_NABAR_VINT.19800101_20231231.nc",
-            "file": "MERRA2_100.inst6_3d_ana_Np.U_NABAR.19800101_20231231.nc",
+            "file": None,
         },
         "NAO": {
             "dvar": "SLP",
@@ -248,12 +251,29 @@ if __name__ == "__main__":
         },
     }
 
+    parser = ArgumentParser(description="calculate zonal wind EOFs")
+    parser.add_argument(
+        "--lev",
+        action="store_true",
+        help="compute the 2D EOF in altitude-latitude space",
+    )
+    args = parser.parse_args()
+
     # all determined by mode, mode must be in mode_atts
     # mode = "NAO"
     mode = "UNAO"
+    do_lev: bool = args.lev
 
-    # ssns = ["ONDJFM"]
-    ssns = ["ann"]  # , "DJF", "MAM", "JJA", "SON", "ONDJFM"]
+    if do_lev:
+        ssns = ["ann"]
+        mode_atts[mode][
+            "file"
+        ] = "MERRA2_100.inst6_3d_ana_Np.U_NABAR.19800101_20231231.nc"
+    else:
+        mode_atts[mode][
+            "file"
+        ] = "MERRA2_100.inst6_3d_ana_Np.U_NABAR_VINT.19800101_20231231.nc"
+        ssns = ["ann", "DJF", "MAM", "JJA", "SON", "ONDJFM"]
 
     # determines number of EOFs to keep, EOFs explaining less
     # % variance than this are discarded; no more than 100 kept
@@ -262,7 +282,7 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     logging.info(mode)
 
-    root = Path(os.environ["merra2"]) / mode_atts[mode]["freq"]
+    root = DATADIR / mode_atts[mode]["freq"]
 
     # open
     file: str = mode_atts[mode]["file"]

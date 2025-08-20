@@ -10,3 +10,5 @@ MERRA2_figs
 .flake8
 mypy.ini
 .dmypy.json
+__pycache__
+.mypy_cache

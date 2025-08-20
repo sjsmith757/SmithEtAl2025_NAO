@@ -1,5 +1,6 @@
+#!/usr/bin/env python
+# coding: utf-8
 import logging
-import os
 from pathlib import Path
 from typing import Optional
 import numpy as np
@@ -67,7 +68,8 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
 
     base_mode = mode.split("_")[0][-3:]
-    fd = Path(os.environ["merra2"]) / "6hrly/EOFs/"
+    datadir = Path(__file__).parent.parent / "data"
+    fd = datadir / "6hrly/EOFs/"
     odir = fd / f"projs/{base_mode}/"
     odir.mkdir(parents=True, exist_ok=True)
 

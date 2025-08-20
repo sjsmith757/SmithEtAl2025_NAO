@@ -1,9 +1,10 @@
+#!/usr/bin/env python
+# coding: utf-8
 from typing import Literal, Optional, Sequence, overload
 import matplotlib as mpl
 import xarray as xr
 import numpy as np
 import matplotlib.pyplot as plt
-import os
 from pathlib import Path
 import warnings
 from metpy.calc import smooth_n_point
@@ -15,24 +16,13 @@ from utils.lanczos_filter import lanczos_low_pass
 from utils.plot_utils import label_panels
 from calc_EOF import comp_anoms
 
-ROOT = Path(os.environ["merra2"])
+CODEDIR = Path(__file__).parent
+ROOT = CODEDIR.parent / "data"
 MEINC = ROOT / "meiv2.nc"
 UNC = ROOT / "6hrly/MERRA2_100.inst6_3d_ana_Np.U_NABAR_VINT.19800101_20231231.nc"
 
 warnings.filterwarnings(action="ignore", category=FutureWarning)
 plt.Figure.label_panels = label_panels
-
-
-def remap_lon(arr: xr.DataArray):
-    if (arr.lon > 0).all():
-        nshift: int = np.abs(arr["lon"] - 180).argmin().values.item() * (
-            -1 if arr.lon[0] < 180 else 1
-        )
-        return arr.assign_coords(lon=arr.lon.where(arr.lon < 180, arr.lon - 360)).roll(
-            lon=nshift, roll_coords=True
-        )
-    else:
-        return arr
 
 
 @overload
@@ -168,7 +158,7 @@ def rad_formatter(rad: float) -> str:
 if __name__ == "__main__":
     dtheta = 5
     show_diagnostics = False
-    save = False
+    save = True
     polar_format = True
 
     ncs_by_var = {
@@ -357,6 +347,8 @@ if __name__ == "__main__":
         plt.subplots_adjust(hspace=0.28)
     if save:
         formatstr = "polar" if polar_format else "rect"
-        plt.savefig(f"MERRA2_figs/nice_NAO_figs/MERRA2.DMD_phase_comp_{formatstr}.png")
+        od = CODEDIR.parent / "results/paper_NAO_figs"
+        od.mkdir(exist_ok=True)
+        plt.savefig(od / f"MERRA2.DMD_phase_comp_{formatstr}.png")
     else:
         plt.show()

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+
+conda activate dmd_env
+cd code
+
+python fetch_nao_merra.py
+python calc_EOF.py
+python calc_EOF.py --lev
+python proj_EOF.py U_NABAR_VINT
+python proj_EOF.py MOM_FLX_NABAR_VINT
+python proj_EOF.py MOM_FLX_NABAR_VINT_UP
+python regress_EOF.py PRECTOT
+python regress_EOF.py SST
+python calc_nao_budget.py
+python plot_NAO_paper_figs.py
+python dmd.py
+python plot_dmd_anim.py
+python spectra.py
+python dmd_comp.py
+python am_noise.py
+python am_noise.py -i

@@ -1,7 +1,8 @@
+#!/usr/bin/env python
+# coding: utf-8
 from typing import Optional
 import numpy as np
 import xarray as xr
-import os
 import logging
 from pathlib import Path
 from dask.diagnostics import ProgressBar
@@ -11,14 +12,10 @@ from utils.xr_tools import update_hist, OpenParams
 from utils.calc_emfc import match_grid
 
 # globals
-VAR = "MOM_FLX_NABAR_VINT_UP"
-# VAR = "MOM_FLX_NABAR_VINT"
-# VAR = "U_NABAR_VINT"
-
 MODE = "UNAO_1D"
-INTERPOLATE = False  # EOF is on EMFC grid
 
-ROOT = Path(os.environ["merra2"]) / "6hrly"
+CODEDIR = Path(__file__).parent
+ROOT = CODEDIR.parent / "data/6hrly"
 CFTIME_CODER = xr.coders.CFDatetimeCoder(True)
 MNC = next(ROOT.glob(f"EOFs/*{MODE}.ann_DJF_MAM_JJA_SON_ONDJFM.19800101_20231231.nc"))
 with xr.open_dataset(MNC, decode_times=CFTIME_CODER) as ds:
@@ -73,7 +70,7 @@ def projX(X: np.ndarray, e: np.ndarray, W: Optional[np.ndarray] = None) -> np.nd
     return projX
 
 
-def proj_EOF(dset: xr.Dataset, EOF: xr.DataArray) -> xr.Dataset:
+def proj_EOF(dset: xr.Dataset, EOF: xr.DataArray, interpolate=False) -> xr.Dataset:
     """
     project a dataset onto an EOF spatial basis to get timeseries
 
@@ -90,7 +87,10 @@ def proj_EOF(dset: xr.Dataset, EOF: xr.DataArray) -> xr.Dataset:
         projected dataset
     """
 
-    if INTERPOLATE:
+    with ProgressBar():
+        dset.load()
+
+    if interpolate:
         match_arr = match_grid(
             dset.to_array(),
             dims=[d for d in dset.dims if (d != "time") and (dset[d].size > 3)],
@@ -103,9 +103,6 @@ def proj_EOF(dset: xr.Dataset, EOF: xr.DataArray) -> xr.Dataset:
             )
     else:
         subdset = dset.sel(SUBSET)
-
-    with ProgressBar():
-        subdset.load()
 
     if ("U_vint" in subdset.data_vars) or ("U" in subdset.data_vars):
         uvar = "U" if "U" in subdset.data_vars else "U_vint"
@@ -166,19 +163,21 @@ def proj_EOF(dset: xr.Dataset, EOF: xr.DataArray) -> xr.Dataset:
     return out_dset
 
 
-def wrap(nc: Path):
-    odir = ROOT / f"EOFs/projs/{VAR}_{MODE}"
+def wrap(nc: Path, interpolate: bool = False):
+    var = nc.name.split(".")[3]
+    odir = ROOT / f"EOFs/projs/{var}_{MODE}"
     odir.mkdir(exist_ok=True)
 
     # open data
-    ncout = odir / nc.name.replace(f".{VAR}.", f".{VAR}_{MODE}.")
+    ncout = odir / nc.name.replace(f".{var}.", f".{var}_{MODE}.")
     logging.basicConfig(level=logging.INFO)
     logging.info("computing " + ncout.name)
 
     dset: xr.Dataset = xr.open_dataset(nc, decode_times=CFTIME_CODER)
     exp_sub = expand_subset(SUBSET, dset)
+    dset = dset.drop_vars("quantization_info", errors="ignore")
 
-    out_dset = proj_EOF(dset.isel(exp_sub), EOF)
+    out_dset = proj_EOF(dset.isel(exp_sub), EOF, interpolate=interpolate)
 
     # save/tweak attributes
     ncattrs = dset.attrs
@@ -197,25 +196,59 @@ if __name__ == "__main__":
     from multiprocessing import Pool
     from tqdm import tqdm
     import dask
+    from argparse import ArgumentParser
+    from functools import partial
 
-    parallel = False
-    ncores = 6
+    parser = ArgumentParser(
+        description="project the variable onto the EOF spatial pattern"
+    )
+    parser.add_argument("var", type=str, help="the variable to project")
+    parser.add_argument(
+        "-i",
+        "--interpolate",
+        action="store_true",
+        help="interpolate the input before projecting",
+    )
+    parser.add_argument(
+        "-N", "--ncores", help="number of processors to utilize", type=int, default=1
+    )
+    parser.add_argument(
+        "-p",
+        "--parallel",
+        help="loop over files using multiprocessing",
+        action="store_true",
+    )
+    args = parser.parse_args()
+
+    var = args.var
+    # var = "MOM_FLX_NABAR_VINT_UP"
+    # var = "MOM_FLX_NABAR_VINT"
+    # var = "U_NABAR_VINT"
+    interpolate = args.interpolate  # EOF is on EMFC grid
+    parallel = args.parallel
+    ncores = args.ncores
 
     odir = ROOT / "EOFs/projs"
     odir.mkdir(exist_ok=True)
 
     # open data
-    ncout = odir / (MNC.name.replace(f"{MODE}.", f"{VAR}_{MODE}."))
+    ncout = odir / (MNC.name.replace(f"{MODE}.", f"{var}_{MODE}."))
 
-    # ncin = sorted((ROOT / f"{VAR}/").glob(f"M*.{VAR}.*.nc"))
-    ncin = [ROOT / f"MERRA2_100.inst6_3d_ana_Np.{VAR}.19800101_20231231.nc"]
+    # ncin = sorted((ROOT / f"{var}/").glob(f"M*.{var}.*.nc"))
+    ncin = [ROOT / f"MERRA2_100.inst6_3d_ana_Np.{var}.19800101_20231231.nc"]
 
     if parallel:
         with Pool(ncores) as pool:
-            list(tqdm(pool.imap_unordered(wrap, ncin), total=len(ncin), ascii=True))
+            list(
+                tqdm(
+                    pool.imap_unordered(partial(wrap, interpolate=interpolate), ncin),
+                    total=len(ncin),
+                    ascii=True,
+                )
+            )
         # for nc in ncin[:1]:
         # wrap(nc)
-        ncouts = sorted(odir.glob(f"{VAR}_{MODE}/M*.{VAR}_{MODE}.*.nc"))
+        ncouts = sorted(odir.glob(f"{var}_{MODE}/M*.{var}_{MODE}.*.nc"))
         ds = xr.open_mfdataset(ncouts, concat_dim="time")
         ds.to_netcdf(ncout)
     else:
@@ -223,7 +256,7 @@ if __name__ == "__main__":
         logging.basicConfig(level=logging.INFO)
         logging.info("computing " + ncout.name)
         kwargs: OpenParams = {
-            "chunks": {"time": -1},
+            "chunks": {},
             "join": "override",
             "concat_dim": "time",
             "decode_times": CFTIME_CODER,
@@ -237,7 +270,8 @@ if __name__ == "__main__":
             dset = xr.open_mfdataset(ncin, **kwargs).isel(exp_sub)
         else:
             dset = ds0.isel(exp_sub)
-        out_dset = proj_EOF(dset, EOF)
+        dset = dset.drop_vars("quantization_info", errors="ignore")
+        out_dset = proj_EOF(dset, EOF, interpolate=interpolate)
 
         # save/tweak attributes
         ncattrs = ds0.attrs

@@ -1,4 +1,5 @@
-import os
+#!/usr/bin/env python
+# coding: utf-8
 from pathlib import Path
 from typing import Dict, List, Hashable, Literal
 from threadpoolctl import threadpool_limits
@@ -10,7 +11,8 @@ from calc_EOF import expand_subset, comp_anoms
 coordDict = Dict[Hashable, slice]
 
 # reanalysis root
-MERRA_ROOT = Path(os.environ["merra2"])
+CODEDIR = Path(__file__).parent
+MERRA_ROOT = CODEDIR.parent / "data"
 
 # geographic region of focus
 MODE_SUBSET: Dict[str, coordDict] = {
@@ -115,10 +117,10 @@ def load_data(
 ) -> xr.Dataset:
 
     files_by_var = {
-        "SLP": "MERRA2.instD_3d_ana_Np.SLP.198001_202312.nc",
-        "TLML": "MERRA2_100.tavg1_2d_flx_Nx.TLML.19800101_20231231.nc",
-        "PRECTOT": "MERRA2_100.tavgD_2d_flx_Nx.PRECTOT.198001_202312.nc",
-        "SST": "630138.sst.oisst-avhrr-v02r01.19820101_20231231.nc",
+        "SLP": "MERRA2.instD_3d_ana_Np.SLP.198001_198003.nc",
+        "TLML": "MERRA2_100.tavg1_2d_flx_Nx.TLML.19800101_19800331.nc",
+        "PRECTOT": "MERRA2_100.tavgD_2d_flx_Nx.PRECTOT.198001_198003.nc",
+        "SST": "630138.sst.oisst-avhrr-v02r01.19820101_19820331.nc",
     }
 
     sub = MODE_SUBSET[mode.split("_")[0]]
@@ -127,7 +129,7 @@ def load_data(
     fd = MERRA_ROOT / "daily"
 
     # expand dims for interpolation
-    ds = xr.open_dataset(fd / files_by_var[basevar])
+    ds = xr.open_dataset((fd / basevar) / files_by_var[basevar])
     dsattrs = ds.attrs.copy()
     if basevar == "SST":
         new_lon = ds.lon.where(ds.lon <= 180, ds.lon - 360)
@@ -135,15 +137,20 @@ def load_data(
         ds = ds.assign_coords(lon=new_lon)
     exp_sub = expand_subset(sub, ds)
     ds = ds.isel(exp_sub).squeeze(drop=True)
+    ds = ds.drop_vars("quantization_info", errors="ignore")
 
     extravar_lookup: Dict[str, List[str]] = {"PRECTOT": ["SLP", "TLML"]}
     extravars = extravar_lookup.get(basevar, [])
 
     dslist = [ds]
     for ev in extravars:
-        with xr.open_dataset(fd / files_by_var[ev]) as eds:
+        with xr.open_dataset((fd / ev) / files_by_var[ev]) as eds:
             exp_sub = expand_subset(sub, eds)
-            dslist.append(eds.isel(exp_sub).squeeze(drop=True))
+            dslist.append(
+                eds.isel(exp_sub)
+                .squeeze(drop=True)
+                .drop_vars("quantization_info", errors="ignore")
+            )
 
     ds = xr.merge(dslist, join="override")
     newtime = ds.time.values.astype("<M8[D]").astype("<M8[ns]")
@@ -159,21 +166,29 @@ if __name__ == "__main__":
     # std libs
     import logging
     from utils.calc_emfc import match_grid
+    from argparse import ArgumentParser
+
+    parser = ArgumentParser(description="regress collections of variables against EOFs")
+    parser.add_argument(
+        "basevar", help="variables to regress", choices=["PRECTOT", "SST"]
+    )
+    parser.add_argument("-r", "--return-range", action="store_true")
+    parser.add_argument("--seasons", nargs="+", type=str, default=["ann"])
+    args = parser.parse_args()
 
     # mode must be in mode_atts
     mode = "UNAO_1D"
-    ssn_list = ["ann"]
-    basevar: Literal["PRECTOT", "SST"]
-    # basevar = "PRECTOT"
-    basevar = "SST"
-    compute_rng = False
+    ssn_list: list[str] = args.seasons
+    basevar: Literal["PRECTOT", "SST"] = args.basevar
+    compute_rng: bool = args.return_range
 
     fd = MERRA_ROOT / "daily"
 
     # set some defaults
     basic_mode = mode.split("_")[0]
     lags = [10, 14] if basevar == "SST" else [0]
-    firstyear, lastyear = (1982 if basevar == "SST" else 1980, 2023)
+    firsttime = "19820101T00" if basevar == "SST" else "19800101T00"
+    lasttime = "19820331T23" if basevar == "SST" else "19800331T23"
     sub = MODE_SUBSET[basic_mode]
 
     odir = fd / f"EOFs/regs/{basic_mode}"
@@ -188,13 +203,14 @@ if __name__ == "__main__":
             f"*{mode}.ann_DJF_MAM_JJA_SON_ONDJFM.19800101_20231231.nc"
         )
     )
-    pcds = xr.open_dataset(pcnc).sel(
-        time=slice(f"{firstyear}0101T00", f"{lastyear}1231T18")
-    )
+    pcds = xr.open_dataset(pcnc).sel(time=slice(firsttime, lasttime))
     pcds = pcds.coarsen(time=4, coord_func="min").mean()
     PC = pcds.PC / pcds.PC.std("time", skipna=True)
 
     ds = load_data(basevar, mode)
+    source: str = ds.encoding["source"]
+    ncattrs: Dict = ds.attrs
+
     if basevar == "SST":
         ds = ds.reindex_like(PC.time)
     else:
@@ -254,17 +270,16 @@ if __name__ == "__main__":
         out_list.append(outds_var)
     outds = xr.merge(out_list)
     # add attrs
-    ncattrs: Dict = ds.attrs
     update_hist(ncattrs, "regressions computed")
     outds.attrs = ncattrs
 
     # write to file
     outnc = odir / (
         ".".join(
-            ds.encoding["source"].split(".")[:2]
+            source.split(".")[:2]
             + [
                 f"{mode}_{basevar}_{'_'.join(ssn_list)}",
-                f"{firstyear}0101_{lastyear}1231",
+                f"{firsttime}_{lasttime}",
                 "nc",
             ]
         )

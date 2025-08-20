@@ -1,3 +1,5 @@
+#!/usr/bin/env python
+# coding: utf-8
 from typing import List, Tuple, TypedDict, Union, Optional, Dict
 from matplotlib.transforms import blended_transform_factory
 import xarray as xr
@@ -9,7 +11,6 @@ from matplotlib.collections import LineCollection
 from matplotlib.cm import ScalarMappable
 from matplotlib.gridspec import GridSpec
 from pathlib import Path
-import os
 from cycler import cycler
 from scipy.signal import stft
 from scipy.stats import gaussian_kde
@@ -23,6 +24,7 @@ from functools import lru_cache
 from inspect import signature
 from shapely.errors import ShapelyDeprecationWarning
 import cmocean
+from threadpoolctl import threadpool_limits
 from utils.xr_tools import Bootstrapper
 from utils.constants import RHO_WATER
 from utils.plot_utils import (
@@ -35,15 +37,15 @@ from utils.lanczos_filter import lanczos_low_pass
 from calc_nao_budget import llregress
 
 # data files
-root = Path(os.environ["merra2"])
+CODEDIR = Path(__file__).parent
+root = CODEDIR.parent / "data"
 regdir = root / "daily/EOFs/regs/UNAO/"
 projdir = root / "6hrly/EOFs/projs/NAO/"
-oprojdir = root / "6hrly/EOFs/projs_old/NAO/"
 filesuffix = ".ann_DJF_MAM_JJA_SON_ONDJFM.19800101_20231231.nc"
 PCNC = root / f"6hrly/EOFs/MERRA2_100.inst6_3d_ana_Np.UNAO_1D{filesuffix}"
 ATMNC = regdir / "MERRA2_100.tavgD_2d_flx_Nx.UNAO_1D_PRECTOT_ann.19800101_20231231.nc"
 OCNNC = regdir / "630138.sst.UNAO_1D_SST_ann.19820101_20231231.nc"
-SSTNC = root / "daily/630138.sst.oisst-avhrr-v02r01.19820101_20231231.nc"
+SSTNC = root / "daily/SST/630138.sst.oisst-avhrr-v02r01.19820101_19820331.nc"
 UPROJNC = (
     projdir.parent / f"MERRA2_100.inst6_3d_ana_Np.U_NABAR_VINT_UNAO_1D{filesuffix}"
 )
@@ -53,7 +55,8 @@ EPNC = projdir.parent / (
 FULLPROJNCS = sorted(projdir.glob("*.U_NABAR_VINT_UNAO_1D_PC?PC?" + filesuffix))
 MEINC = root / "meiv2.nc"
 
-ODIR = Path(os.environ["HOME"]) / "projects/NAO_DMD/MERRA2_figs/nice_NAO_figs"
+ODIR = CODEDIR.parent / "results/supp_NAO_figs"
+ODIR.mkdir(exist_ok=True)
 
 
 # plt.Figure.savefig = svg_savefig
@@ -689,11 +692,12 @@ def compute_cross_EOF_params(
             valid = slice(-lag, None) if lag <= 0 else slice(None, -lag)
             xsub = x.isel({dim: valid})
             ysub = y.shift({dim: -lag}).isel({dim: valid})
-            slope = (
-                np.corrcoef(xsub.values, ysub.values)[0, 1]
-                * ysub.std(dim)
-                / xsub.std(dim)
-            )
+            with threadpool_limits(limits=1, user_api="blas"):
+                slope = (
+                    np.corrcoef(xsub.values, ysub.values)[0, 1]
+                    * ysub.std(dim)
+                    / xsub.std(dim)
+                )
             return slope.values
 
         A = np.array(
@@ -708,7 +712,8 @@ def compute_cross_EOF_params(
                 [reg(pc2, m1) if cross_fdbk else 0.0, reg(pc2, m2)],
             ]
         )
-        b_list = (np.linalg.inv(A) @ B).T.flatten()
+        with threadpool_limits(limits=1, user_api="blas"):
+            b_list = (np.linalg.inv(A) @ B).T.flatten()
         bds = xr.merge(
             [
                 xr.DataArray(
@@ -782,14 +787,7 @@ def compute_cross_EOF(
         tend *= 4
 
     B_all = compute_cross_EOF_params(
-        pc1,
-        pc2,
-        z1,
-        z2,
-        m1,
-        m2,
-        t0,
-        tend,
+        *(pc1, pc2, z1, z2, m1, m2, t0, tend),
         return_mean=False,
         daily=daily,
         cross_fdbk=cross_fdbk,
@@ -1074,16 +1072,19 @@ def plot_autocorr_trajs(mask_insig: bool = False, save: bool = False):
 
 
 if __name__ == "__main__":
-    # saving = True
-    saving = False
+    saving = True
+    # saving = False
 
     # cannot run all funcs simultaneously, seg faults if other funcs run prior...
-    # plot_tau(save=saving)
-    # plot_proj_budg(save=saving, mask_insig=True)
+    plot_tau(save=saving)
+    plot_proj_budg(save=saving, mask_insig=True)
     plot_regs(save=saving, mask_insig=False)
-    # compute_cross_EOF(make_figs=False, return_range=True, cross_fdbk=True)
-    # make_autocorr_plots(seasonal=True, mask_insig=False, save=saving)
-    # plot_autocorr_trajs(mask_insig=False, save=saving)
+    print("Table 1")
+    compute_cross_EOF(make_figs=False, return_range=True, cross_fdbk=True)
+    print("\n" + r"Table 1 -- b_{ij}=0")
+    compute_cross_EOF(make_figs=False, return_range=True, cross_fdbk=False)
+    make_autocorr_plots(seasonal=True, mask_insig=True, save=saving)
+    plot_autocorr_trajs(mask_insig=True, save=saving)
 
     if not saving:
         plt.show()
