@@ -373,8 +373,11 @@ class ARFeedbackModel(object):
             the synthetic zonal wind data
         """
 
+        # prevent modifying these attributes
         self.B = np.array(B)
+        self.B.setflags(write=False)
         self.tau = np.array(tau)
+        self.tau.setflags(write=False)
 
         self.nstep = int(steps_per_day)
         if self.nstep < 1:
@@ -474,7 +477,7 @@ class ARFeedbackModel(object):
                 z0 = np.zeros(2)
         t = np.arange(0, tf - t0, 1.0 / self.nstep)[:, None, None]
         # eigs, modes = np.linalg.eig(self.B - np.diag(1.0 / self.tau))
-        # oper = (modes @ (np.exp(eigs * t) * np.eye(2)) @ np.linalg.inv(modes)).real
+        # oper = (modes @ (np.exp(np.diag(eigs) * t)) @ np.linalg.inv(modes)).real
         oper = expm((self.B - np.diag(1.0 / self.tau)) * t)
         return oper @ z0
 
