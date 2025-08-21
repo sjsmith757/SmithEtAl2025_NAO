@@ -24,7 +24,7 @@ import time
 from warnings import warn
 import tqdm
 from itertools import repeat
-from multiprocessing import Pool
+from multiprocessing import get_context
 from functools import partial
 
 try:
@@ -683,7 +683,7 @@ class Bootstrapper(object):
         args = repeat(arrs, self.nseries)
         tqdm_kwargs = {"total": self.nseries, "ascii": True}
         if self.nprocs > 1:
-            with Pool(self.nprocs) as mypool:
+            with get_context("spawn").Pool(self.nprocs) as mypool:
                 samples = list(
                     tqdm.tqdm(
                         mypool.imap_unordered(

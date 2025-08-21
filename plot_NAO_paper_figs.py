@@ -52,7 +52,9 @@ UPROJNC = (
 EPNC = projdir.parent / (
     "MERRA2_100.inst6_3d_ana_Np.MOM_FLX_NABAR_VINT_UP_UNAO_1D" + filesuffix
 )
-FULLPROJNCS = sorted(projdir.glob("*.U_NABAR_VINT_UNAO_1D_PC?PC?" + filesuffix))
+FULLPROJNCS = sorted(
+    projdir.glob("*.U_NABAR_VINT_UNAO_1D_PC?PC?.ann_ONDJFM.19800101_20231231.nc")
+)
 MEINC = root / "meiv2.nc"
 
 ODIR = CODEDIR.parent / "results/supp_NAO_figs"
@@ -186,6 +188,8 @@ def get_PC_EOF(ssn: Union[str, tuple[str]] = "ann") -> xr.Dataset:
         selssn = ssn
     with xr.open_dataset(PCNC) as ds:
         subds = ds.sel(season=selssn)
+    for d in subds.data_vars:
+        subds[d].values.setflags(write=False)
     return subds
 
 
@@ -239,6 +243,10 @@ def setup_regs() -> Tuple[xr.Dataset, xr.Dataset]:
     landmask = get_landmask()
     ocnds["sst"] = ocnds.sst.where(landmask)
     ocnds["sst"].attrs["units"] = "K"
+    for d in atmds.data_vars:
+        atmds[d].values.setflags(write=False)
+    for d in ocnds.data_vars:
+        ocnds[d].values.setflags(write=False)
 
     return atmds, ocnds
 
@@ -278,6 +286,7 @@ def setup_proj_budg_arr(plotvars: tuple[str], titles: tuple[str]):
             .to_array("variable")
             .assign_coords(variable=list(titles))
         )
+    plot_arr.values.setflags(write=False)
     return plot_arr
 
 
@@ -306,9 +315,11 @@ def setup_complex_trajs(lfreq: float = 1 / 160) -> List[np.ndarray]:
 @lru_cache
 def get_mz_series() -> xr.Dataset:
     with xr.open_dataset(UPROJNC) as ds:
-        z = ds.U.sel(season="ann")
+        z = ds["U"].sel(season="ann")
     with xr.open_dataset(EPNC) as ds:
-        m = ds.EMFC.sel(season="ann") * 4 / 8.5 * 24 * 3600
+        m = ds["EMFC"].sel(season="ann") * 4 / 8.5 * 24 * 3600
+    m.values.setflags(write=False)
+    z.values.setflags(write=False)
     return xr.merge([z, m])
 
 
@@ -685,19 +696,18 @@ def compute_cross_EOF_params(
     tend: int,
     return_mean: bool = True,
     daily: bool = False,
-    cross_fdbk=True,
+    cross_fdbk: bool = True,
 ) -> xr.Dataset:
     def compute_feedbacks(lag: int) -> xr.Dataset:
         def reg(x: xr.DataArray, y: xr.DataArray, dim: str = "time") -> np.ndarray:
             valid = slice(-lag, None) if lag <= 0 else slice(None, -lag)
             xsub = x.isel({dim: valid})
             ysub = y.shift({dim: -lag}).isel({dim: valid})
-            with threadpool_limits(limits=1, user_api="blas"):
-                slope = (
-                    np.corrcoef(xsub.values, ysub.values)[0, 1]
-                    * ysub.std(dim)
-                    / xsub.std(dim)
-                )
+            slope = (
+                np.corrcoef(xsub.values, ysub.values)[0, 1]
+                * ysub.std(dim)
+                / xsub.std(dim)
+            )
             return slope.values
 
         A = np.array(
@@ -712,8 +722,7 @@ def compute_cross_EOF_params(
                 [reg(pc2, m1) if cross_fdbk else 0.0, reg(pc2, m2)],
             ]
         )
-        with threadpool_limits(limits=1, user_api="blas"):
-            b_list = (np.linalg.inv(A) @ B).T.flatten()
+        b_list = (np.linalg.inv(A) @ B).T.flatten()
         bds = xr.merge(
             [
                 xr.DataArray(
@@ -728,9 +737,12 @@ def compute_cross_EOF_params(
         bds.lag.attrs["units"] = "days"
         return bds
 
-    tau1 = compute_tau(z1.values, m1.values, daily=daily)[0]
-    tau2 = compute_tau(z2.values, m2.values, daily=daily)[0]
-    B_all = xr.concat([compute_feedbacks(lag) for lag in range(t0, tend)], dim="lag")
+    with threadpool_limits(limits=1, user_api="blas"):
+        tau1 = compute_tau(z1.values, m1.values, daily=daily)[0]
+        tau2 = compute_tau(z2.values, m2.values, daily=daily)[0]
+        B_all = xr.concat(
+            [compute_feedbacks(lag) for lag in range(t0, tend)], dim="lag"
+        )
     B_all["tau1"] = xr.DataArray(tau1)
     B_all["tau2"] = xr.DataArray(tau2)
     B_all.tau1.attrs["units"] = "days"
@@ -795,11 +807,11 @@ def compute_cross_EOF(
     B = B_all.mean("lag")
     B = compute_omega_sigma(B)
     if return_range:
-        warnings.simplefilter("ignore", UserWarning)
+        # warnings.simplefilter("ignore", UserWarning)
         boot_cross_EOF = Bootstrapper(
             compute_cross_EOF_params,
             series_size=30 * (1 if daily else 4) * 365,
-            nprocs=20,
+            nprocs=10,
         )
         B_rng: xr.Dataset = boot_cross_EOF(  # type: ignore
             (pc1, pc2, z1, z2, m1, m2),
@@ -1072,19 +1084,39 @@ def plot_autocorr_trajs(mask_insig: bool = False, save: bool = False):
 
 
 if __name__ == "__main__":
+    from argparse import ArgumentParser
+
     saving = True
     # saving = False
 
+    parser = ArgumentParser(
+        description="plot supplemental figures for Smith et al. 2025"
+    )
+    parser.add_argument(
+        "num",
+        help="the number of the function to run",
+        type=int,
+        choices=list(range(7)),
+    )
+    FLAG = parser.parse_args().num
+
     # cannot run all funcs simultaneously, seg faults if other funcs run prior...
-    plot_tau(save=saving)
-    plot_proj_budg(save=saving, mask_insig=True)
-    plot_regs(save=saving, mask_insig=False)
-    print("Table 1")
-    compute_cross_EOF(make_figs=False, return_range=True, cross_fdbk=True)
-    print("\n" + r"Table 1 -- b_{ij}=0")
-    compute_cross_EOF(make_figs=False, return_range=True, cross_fdbk=False)
-    make_autocorr_plots(seasonal=True, mask_insig=True, save=saving)
-    plot_autocorr_trajs(mask_insig=True, save=saving)
+    if FLAG == 0:
+        plot_tau(save=saving)
+    if FLAG == 1:
+        plot_proj_budg(save=saving, mask_insig=True)
+    if FLAG == 2:
+        plot_regs(save=saving, mask_insig=False)
+    if FLAG == 3:
+        print("Table 1")
+        compute_cross_EOF(make_figs=False, return_range=True, cross_fdbk=True)
+    if FLAG == 4:
+        print("\n" + r"Table 1 -- b_{ij}=0")
+        compute_cross_EOF(make_figs=False, return_range=True, cross_fdbk=False)
+    if FLAG == 5:
+        make_autocorr_plots(seasonal=True, mask_insig=True, save=saving)
+    if FLAG == 6:
+        plot_autocorr_trajs(mask_insig=True, save=saving)
 
     if not saving:
         plt.show()
