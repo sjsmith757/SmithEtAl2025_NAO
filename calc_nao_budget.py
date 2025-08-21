@@ -60,7 +60,7 @@ def xllregress(
 if __name__ == "__main__":
     mode = "UNAO_1D"
     var = "U_NABAR_VINT"
-    seasons = ["ann", "DJF", "MAM", "JJA", "SON", "ONDJFM"]  # , "MAMJJASON"]
+    seasons = ["ann", "ONDJFM"]  # , "MAMJJASON"]
     years = "19800101_20231231"
     lagwidth = 30
     regress = True
@@ -73,7 +73,7 @@ if __name__ == "__main__":
     odir = fd / f"projs/{base_mode}/"
     odir.mkdir(parents=True, exist_ok=True)
 
-    ssnstr = "_".join(seasons)
+    ssnstr = "ann_DJF_MAM_JJA_SON_ONDJFM"
     varnc = next(fd.glob(f"projs/*{var}_{mode}.{ssnstr}.{years}.nc"))
     fdset = xr.open_dataset(varnc)
 
@@ -133,7 +133,7 @@ if __name__ == "__main__":
             ssndset = dset.sel(season=ssn) * YEOFsign.sel(season=ssn).values
             for v in dset.data_vars:
                 # if v != "U":
-                logging.info(v)
+                logging.info(f"{(XPC,YPC)}; {ssn}; {v}")
                 da = ssndset[v]
                 if regress:
                     reg_ds[v] = xllregress(pc_ssn, da, win=lagwidth * 4)
@@ -163,5 +163,5 @@ if __name__ == "__main__":
             / varnc.name.replace(
                 f"{var}_{mode}",
                 f"{var}_{mode}{'' if regress else '_corr'}_PC{XPC+1}PC{YPC+1}",
-            )
+            ).replace(ssnstr, "_".join(seasons))
         )

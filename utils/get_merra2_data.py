@@ -12,7 +12,7 @@ import xarray as xr
 # directory to save output data in. The final directory name is assumed to be the field/
 # variable name being downloaded, and it will consequently be inserted into the
 # downloaded filenames to ensure unique names
-ODIR = Path(os.environ["merra2"]) / "6hrlyb/DTDT"
+ODIR = Path(__file__).parent.parent.parent / "data/6hrly/UV"
 # whether to stop the code upon HTTP/connection errors. Run for at least one file to
 # ensure the script is working properly before turning this off
 RAISE_ERRORS = False

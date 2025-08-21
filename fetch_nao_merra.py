@@ -202,7 +202,7 @@ def plot_var(f: Path):
                 .mean("time", keep_attrs=True)
                 .squeeze(drop=True)
             )
-        var = da.name
+            var = da.name
 
         # nice units
         if "EMFC" in var:
@@ -219,6 +219,7 @@ def plot_var(f: Path):
             meanda.attrs["units"] = "\u00b0C"
         plot2d = "lev" in meanda.dims
         plt.matplotlib.use("Agg")
+        plt.figure()
         meanda.plot(x="lat", yincrease=not plot2d)
         plt.gca().xaxis.set_major_formatter(lat_formatter)
         plt.xlabel("")

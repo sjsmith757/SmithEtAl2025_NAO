@@ -112,6 +112,7 @@ for ax, coords in zip(axs, grid.name_dicts.flatten()):
             colors="none",
             add_colorbar=False,
             add_labels=False,
+            xlim=plt.xlim(),
         )
     )
     cs.set_edgecolors(["k", "none"])
