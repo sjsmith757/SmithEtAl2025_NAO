@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 # coding: utf-8
+from typing import Any
 import xarray as xr
 from pathlib import Path
 import numpy as np
@@ -61,7 +62,7 @@ slp_detrend = comp_anoms(slp)
 up = u_detrend.sel(lat=slice(30, 70))
 pp = slp_detrend.sel(lat=slice(30, 70)) / 100
 
-spec_kwargs = {"normed": True, "boundary": "even", "average": None}
+spec_kwargs: dict[str, Any] = {"normed": True, "boundary": "even", "average": None}
 Upower_samps = xspec(up, nperseg=8192 * 2, fs=4, **spec_kwargs)
 Upower = Upower_samps.mean("window").sel(freq=slice(0, 1 / 2))
 Ppower_samps = xspec(pp, nperseg=8192 // 2, fs=1, **spec_kwargs)
@@ -120,10 +121,12 @@ for ax, coords in zip(axs, grid.name_dicts.flatten()):
 axs[1].set_xlabel("Frequency (days$^{-1}$)")
 axs[0].text(1 / 143.6, 28.5, "predicted\nperiod", c="red", ha="center", va="top")
 
-for t in grid.cbar.ax.yaxis.get_ticklines():
-    t.set_linewidth(1.0)
-for sp in grid.cbar.ax.spines.values():
-    sp.set_linewidth(1.0)
+cbar = grid.cbar
+if cbar is not None:
+    for t in cbar.ax.yaxis.get_ticklines():
+        t.set_linewidth(1.0)
+    for sp in cbar.ax.spines.values():
+        sp.set_linewidth(1.0)
 
 od = codedir.parent / "results/paper_NAO_figs"
 od.mkdir(exist_ok=True)

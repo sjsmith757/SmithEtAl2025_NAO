@@ -786,7 +786,7 @@ def update_hist(attrs_dict: Dict, desc: str):
     return
 
 
-def xstft(arr: xr.DataArray, **stft_kwargs: Optional[dict]) -> xr.DataArray:
+def xstft(arr: xr.DataArray, **stft_kwargs) -> xr.DataArray:
     if stft_kwargs is None:
         stft_kwargs = {}
     n = stft_kwargs.get("nperseg", 256)
@@ -817,7 +817,7 @@ def xspec(
     use_scipy: bool = False,
     normed: bool = False,
     verbose: bool = True,
-    **stft_kwargs: Optional[dict],
+    **stft_kwargs,
 ) -> xr.DataArray:
     if stft_kwargs is None:
         stft_kwargs = {}

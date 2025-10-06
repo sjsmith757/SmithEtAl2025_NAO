@@ -232,15 +232,14 @@ if __name__ == "__main__":
         units: str
         freq: str
         subset: Mapping[Hashable, slice | int]
-        file: Optional[str | Path]
+        file: str
 
-    mode_atts: dict[ModeAttrs] = {
+    mode_atts: dict[str, ModeAttrs] = {
         "UNAO": {
             "dvar": "U",
             "units": "m/s",
             "freq": "6hrly",
             "subset": {"lat": slice(20.0, 70.0)},
-            "file": None,
         },
         "NAO": {
             "dvar": "SLP",
@@ -285,7 +284,7 @@ if __name__ == "__main__":
     root = DATADIR / mode_atts[mode]["freq"]
 
     # open
-    file: str = mode_atts[mode]["file"]
+    file = mode_atts[mode]["file"]
     ds = xr.open_dataset(root / file)
 
     # need to match with EMFC grid, but first expand selection

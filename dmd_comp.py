@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # coding: utf-8
-from typing import Literal, Optional, Sequence, overload
+from typing import Any, Literal, Optional, Sequence, overload
 import matplotlib as mpl
 import xarray as xr
 import numpy as np
@@ -264,7 +264,10 @@ if __name__ == "__main__":
         dpi=300 if save else 100,
         subplot_kw={"projection": "polar"} if polar_format else {},
     )
-    plot_kwargs = {"x": "phase", "yincrease": False if polar_format else True}
+    plot_kwargs: dict[str, Any] = {
+        "x": "phase",
+        "yincrease": False if polar_format else True,
+    }
     ax: plt.Axes
     for ax, comp, comp_sig, cmap in zip(axs.flatten(), comps, comp_sigs, cmaps):
         pcomp = comp.assign_coords(phase=comp.phase * np.pi / 180).sel(
@@ -309,7 +312,7 @@ if __name__ == "__main__":
                 )
             )
             ax.set_xlim(0, 2 * np.pi)
-            ax.set_ylim(90, pcomp["lat"][0].values)
+            ax.set_ylim(90, pcomp["lat"][0].item())
             ax.text(
                 *(np.pi / 8, 20, "20\u00b0N"),
                 ha="left",

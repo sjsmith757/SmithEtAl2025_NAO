@@ -486,7 +486,7 @@ class ARFeedbackModel(object):
     ) -> np.ndarray:
         if self.u is not None:
             z0 = self.z[np.abs(self.time - t0).argmin()]
-            kwargs = {"tf": tf}
+            kwargs: dict[str, Optional[float | np.ndarray]] = {"tf": tf}
             if t0 is not None:
                 kwargs["t0"] = t0
             if u0 is not None:
@@ -594,7 +594,10 @@ class ARFeedbackModel(object):
 
         def plot_cross_predict(omega: float, delta: float, sigma: float, c: str):
             y = np.exp(-np.abs(days) * sigma) * np.sin(omega * days + delta)
-            plot_kwargs = {"label": f"prd={2*np.pi/omega:.1f} days", "ls": "--"}
+            plot_kwargs: dict[str, Any] = {
+                "label": f"prd={2*np.pi/omega:.1f} days",
+                "ls": "--",
+            }
             plt.plot(days, y, c=c, **plot_kwargs)
 
         if self.z is not None:

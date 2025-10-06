@@ -146,7 +146,7 @@ def fetch_merra_data(
                     for chunk in result.iter_content(chunk_size=1024 * 1024):
                         if chunk:
                             f.write(chunk)
-                            if VERBOSE:
+                            if isinstance(pbar, tqdm):
                                 pbar.update(len(chunk))
             if VERBOSE:
                 logging.info(fname + " saved!")
