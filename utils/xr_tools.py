@@ -655,7 +655,7 @@ class Bootstrapper(object):
         if nprocs is None:
             nprocs = 1
         if chunksize is None:
-            chunksize = nseries // (10 * nprocs)
+            chunksize = max(nseries // (10 * nprocs), 1)
         if samp_kwargs is None:
             samp_kwargs = {}
         if isinstance(conf, list):

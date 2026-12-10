@@ -1,8 +1,11 @@
 from functools import partial
-from typing import Callable, Literal, Union, Tuple, Optional
+from typing import Callable, Literal, Union, Tuple, Optional, overload
 import warnings
 import numpy as np
 import xarray as xr
+import dask.array as da
+from dask.diagnostics import ProgressBar
+from .dask_tools import square_chunks, xr_using_dask
 
 SelType = Union[int, slice]
 
@@ -11,19 +14,37 @@ def projmag(X: np.ndarray, e: np.ndarray) -> float:
     return np.linalg.norm((X @ e) / np.linalg.norm(e)) / np.linalg.norm(X)  # type: ignore
 
 
+@overload
 def exact_dmd(
     X: np.ndarray,
     tau: int,
     n: Union[int, float] = 5,
     correct_eigs: bool = True,
-) -> Tuple[np.ndarray, np.ndarray]:
+) -> Tuple[np.ndarray, np.ndarray]: ...
+
+
+@overload
+def exact_dmd(
+    X: da.Array,
+    tau: int,
+    n: Union[int, float] = 5,
+    correct_eigs: bool = True,
+) -> Tuple[da.Array, da.Array]: ...
+
+
+def exact_dmd(
+    X: np.ndarray | da.Array,
+    tau: int,
+    n: Union[int, float] = 5,
+    correct_eigs: bool = True,
+) -> Tuple[np.ndarray | da.Array, np.ndarray | da.Array]:
     """
     Exact DMD ([Tu et al. 2014](http://doi.org/10.3934/jcd.2014.1.391)), adapted from J.
     Lu Matlab algorithm to Python by S. Smith
 
     Parameters
     ----------
-    X : np.ndarray
+    X : np.ndarray | da.Array
         array containing data snapshots. Snapshots are assumed to be the 2nd dimension
         (cols of X)
     tau : int
@@ -51,11 +72,17 @@ def exact_dmd(
     X1 = X[:, :-tau]
     X2 = X[:, tau:]
     # truncated r-rank SVD of X
-    U, s, V = np.linalg.svd(X1, full_matrices=False)
+    if isinstance(X, da.Array):
+        svd_result = da.linalg.svd_compressed(
+            square_chunks(X1), n if n > 1 else 100, n_power_iter=2
+        )
+    else:
+        svd_result = np.linalg.svd(X1, full_matrices=False)
+    U, s, V = svd_result
     if isinstance(n, float):
         if (n < 1) & (n > 0):
-            s2: np.ndarray = (s**2) / (s**2).sum()
-            n = int((s2.cumsum() < n).sum()) + 2
+            s2: np.ndarray | da.Array = (s**2) / (s**2).sum()
+            n = int((s2.cumsum(axis=0) < n).sum()) + 2
         else:
             raise ValueError("if n is float, must be between 0 and 1")
 
@@ -63,14 +90,20 @@ def exact_dmd(
 
     # low-rank approximation of A (SP17 sigma C_hat sigma^-1)
     # Atilde = U[:, :n].T @ X2 @ V[:n, :].T @ Sinv
-    Atilde = np.linalg.multi_dot([U[:, :n].T, X2, V[:n, :].T, Sinv])
+    if isinstance(X, da.Array):
+        with ProgressBar():
+            Atilde = da.matmul(
+                U[:, :n].T, da.matmul(square_chunks(X2), da.matmul(V[:n, :].T, Sinv))
+            ).compute()
+    else:
+        Atilde = np.linalg.multi_dot([U[:, :n].T, X2, V[:n, :].T, Sinv])
 
     # eigen-decomposition of Atilde (W includes sigma)
-    Lambda, W = np.linalg.eig(Atilde)
+    Lambda, W = np.linalg._umath_linalg.eig(Atilde)
 
     # DMD modes of A
     # Phi = X2 @ V[:n, :].T @ Sinv @ W @ np.diag(1 / Lambda)
-    Phi = U[:, :n] @ W
+    Phi = np.matmul(U[:, :n], W)
     eigs = np.log(Lambda) / tau
 
     # instead of below, repeat above using tau + 1 and then the phase needs
@@ -81,14 +114,26 @@ def exact_dmd(
     # (given phase -pi instead of 0)
     if correct_eigs:
         bad_real_eigs = np.isclose(np.abs(eigs.imag), np.pi / tau)
-        eigs[bad_real_eigs] = eigs[bad_real_eigs].real
+        eigs = np.where(bad_real_eigs, eigs.real, eigs)
 
     return eigs, Phi
 
 
+@overload
 def lag_dmd(
     X: np.ndarray, tau: int, n: Union[int, float] = 5, ord: Literal[1, 2] = 1
-) -> Tuple[np.ndarray, np.ndarray]:
+) -> Tuple[np.ndarray, np.ndarray]: ...
+
+
+@overload
+def lag_dmd(
+    X: da.Array, tau: int, n: Union[int, float] = 5, ord: Literal[1, 2] = 1
+) -> Tuple[da.Array, da.Array]: ...
+
+
+def lag_dmd(
+    X: np.ndarray | da.Array, tau: int, n: Union[int, float] = 5, ord: Literal[1, 2] = 1
+) -> Tuple[np.ndarray | da.Array, np.ndarray | da.Array]:
 
     eigs0, Phi = exact_dmd(X, tau, n)
     if ord not in [1, 2]:
@@ -148,9 +193,11 @@ def xr_dmd(
     stack_list = [d for d in arr_rnm.dims if d != "time"]
     if "lev" in stack_list:
         lev = arr_rnm["lev"]
-        weights = weights * -(lev.diff("lev") + lev.diff("lev", label="lower")) / 2
+        weights = weights * np.abs(lev.diff("lev") + lev.diff("lev", label="lower")) / 2
         arr_rnm = arr_rnm.sel(lev=weights["lev"])
-    arr_weight = (arr_rnm * np.sqrt(weights)).stack(grid=stack_list)
+    arr_weight = (arr_rnm * np.sqrt(weights).astype(arr_rnm.dtype)).stack(
+        grid=stack_list
+    )
     dmd_func: Callable = exact_dmd if ord == 0 else partial(lag_dmd, ord=ord)  # type: ignore
     dmdres: Tuple[xr.DataArray, xr.DataArray] = xr.apply_ufunc(
         dmd_func,
@@ -158,6 +205,7 @@ def xr_dmd(
         kwargs={"tau": lag, "n": n},
         input_core_dims=[["grid", "time"]],
         output_core_dims=[["mode"], ["grid", "mode"]],
+        dask="allowed",
     )
     eigs, zarr = dmdres
     eigs["mode"] = np.arange(eigs.size)
@@ -224,13 +272,17 @@ def get_dmd_ts(
     """
     if mode is None:
         mode = slice(None)
-    Q = xr.apply_ufunc(lambda Z: Z.conj() @ np.linalg.inv(Z.T @ Z.conj()), zarr)
+    inv_func = (da if xr_using_dask(arr) else np).linalg.inv
+    Q = xr.apply_ufunc(
+        lambda Z: Z.conj() @ inv_func(Z.T @ Z.conj()), zarr, dask="allowed"
+    )
     return xr.apply_ufunc(
         lambda x, e: (x @ e).squeeze(),
         arr,
         Q,
         input_core_dims=[["grid"], ["grid", "mode"]],
         output_core_dims=[["mode"]],
+        dask="allowed",
     ).sel(mode=mode)
 
 
@@ -264,6 +316,7 @@ def recover_dmd(
         zarr.sel(mode=mode),
         input_core_dims=[["mode"], ["mode"]],
         output_core_dims=[[]],
+        dask="allowed",
     ).real
 
 
