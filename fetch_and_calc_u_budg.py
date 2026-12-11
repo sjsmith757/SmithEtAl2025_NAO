@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 # coding: utf-8
 from calendar import monthrange
+from functools import partial
 from typing import Iterable, Optional, overload
 import xarray as xr
 from pathlib import Path
@@ -9,7 +10,6 @@ from multiprocessing import Pool
 import logging
 from datetime import datetime
 from dateutil.relativedelta import relativedelta
-import os
 
 from utils.xr_tools import area_ave, vint
 from utils.get_merra2_data import fetch_merra_data, parse_atts, get_oname
@@ -18,17 +18,16 @@ from utils.calc_emfc import calc_EMFC, match_grid
 DEBUG = True
 
 CODEDIR = Path(__file__).parent
-ROOT = Path(os.environ["SCRATCH"]) / "ERA5/6hrly"
-TMPDIR = ROOT / "UV"
+ROOT = CODEDIR.parent / "data"
 EWBOUNDS = slice(-100, 30)
 
 
-def get_ofile(url_or_path: str | Path, var: str) -> Path:
-    var = var.upper()
+def get_ofile(url_or_path: str | Path, odir: Path) -> Path:
+    var = odir.name.upper()
     if "://" in str(url_or_path):  # url
-        oname = get_oname(parse_atts(str(url_or_path))["LABEL"], Path(var))
+        oname = get_oname(parse_atts(str(url_or_path))["LABEL"], odir)
     else:  # path
-        fname = str(Path(url_or_path).relative_to(ROOT / "U"))
+        fname = str(Path(url_or_path).relative_to(odir.parent / "U"))
         match var:
             case "SP":
                 timestr = fname.split(".")[-2]
@@ -44,13 +43,15 @@ def get_ofile(url_or_path: str | Path, var: str) -> Path:
                 oname = fname.replace("131_u", "132_v")
             case _:
                 oname = fname.replace("131_u", var.lower())
-    of = ROOT / var / oname
-    if var != TMPDIR.name:
+    of = odir / oname
+    if var != "UV":
         of = Path(str(of).replace("MERRA2_401.", "MERRA2_400."))
     return of
 
 
-def is_url_done(url_or_path: str | Path) -> bool:
+def is_url_done(url_or_path: str | Path, root: Optional[Path] = None) -> bool:
+    if root is None:
+        root = Path()
     varlist = [
         "U_NABAR",
         "MOM_FLX_NABAR",
@@ -58,7 +59,7 @@ def is_url_done(url_or_path: str | Path) -> bool:
         "MOM_FLX_NABAR_VINT",
         "MOM_FLX_NABAR_VINT_UP",
     ]
-    return all(get_ofile(url_or_path, var).exists() for var in varlist)
+    return all(get_ofile(url_or_path, root / var).exists() for var in varlist)
 
 
 XObj = xr.DataArray | xr.Dataset
@@ -73,40 +74,59 @@ def remap_lon(arr: xr.Dataset) -> xr.Dataset: ...
 
 
 def remap_lon(arr: XObj) -> XObj:
-    lon = arr["lon"]
-    if (lon < 0).any():
-        return arr
-    else:
-        return arr.assign_coords(lon=lon.where(lon < 180, lon - 360)).roll(
-            lon=lon.size // 2, roll_coords=True
-        )
+    if "lon" in arr.dims:
+        lon = arr["lon"]
+        if not (lon < 0).any():
+            arr = arr.assign_coords(lon=lon.where(lon < 180, lon - 360))
+        if arr.lon[1] > 0:
+            arr = arr.roll(lon=lon.size // 2, roll_coords=True)
+    return arr
 
 
-def fix_era_coords(ds: xr.Dataset) -> xr.Dataset:
+@overload
+def fix_era_coords(arr: xr.DataArray) -> xr.DataArray: ...
+
+
+@overload
+def fix_era_coords(arr: xr.Dataset) -> xr.Dataset: ...
+
+
+def fix_era_coords(ds: XObj) -> XObj:
     ods = ds.rename({c: c[:3] for c in map(str, ds.dims) if c != "time"})
-    if ods["lat"][0] >= ods["lat"][1]:
-        ods = ods.sortby("lat")
+    for d in ["lon", "lat"]:
+        if d in ods.dims:
+            if ods[d][0] >= ods[d][1]:
+                ods = ods.sortby(d)
     if "lev" in ods.dims:
         if ods["lev"][0] <= ods["lev"][1]:
             ods = ods.sortby("lev", ascending=False)
-    return remap_lon(ods)
+    ods = remap_lon(ods)
+    return ods
 
 
 def load_uvds(
-    url_or_path: str | Path, raise_download_errors: bool = False
+    url_or_path: str | Path,
+    raise_download_errors: bool = False,
+    tmpdir: Optional[Path] = None,
 ) -> Optional[xr.Dataset]:
     if "://" in str(url_or_path):  # url
-        uvfile = get_ofile(url_or_path, TMPDIR.name)
+        if tmpdir is None:
+            raise ValueError(
+                "if copying files from remote server, please specify a temporary "
+                "directory to copy into"
+            )
+        uvfile = get_ofile(url_or_path, tmpdir)
         if not uvfile.exists():
             logging.info(f"downloading {uvfile.name}")
-            fetch_merra_data(str(url_or_path), raise_download_errors, TMPDIR)
+            fetch_merra_data(str(url_or_path), raise_download_errors, tmpdir)
         try:
             ds = xr.open_dataset(uvfile)
         except OSError:
             return None
     else:  # Path
-        vfile = get_ofile(url_or_path, "V")
-        spfile = get_ofile(url_or_path, "SP")
+        datadir = Path(url_or_path).parent.parent.parent
+        vfile = get_ofile(url_or_path, datadir / "V")
+        spfile = get_ofile(url_or_path, datadir / "SP")
         date = Path(url_or_path).name.split(".")[-2][:8]
         ds = xr.open_mfdataset(
             [url_or_path, vfile, spfile],
@@ -139,6 +159,7 @@ def na_mean(da: xr.DataArray, adjust_lon: bool = False) -> xr.Dataset:
 
 def download_and_process_file(
     url_or_path: str | Path,
+    tmpdir: Optional[Path] = None,
     raise_download_errors: bool = False,
     remove_tmp: bool = False,
 ):
@@ -159,20 +180,26 @@ def download_and_process_file(
         vintds[da.name].attrs["long_name"] = levstr + f", {dname}"
         return vintds
 
-    ufile = get_ofile(url_or_path, "U_NABAR")
-    uvint_file = get_ofile(url_or_path, "U_NABAR_VINT")
-    momfile = get_ofile(url_or_path, "MOM_FLX_NABAR")
-    momvint_file = get_ofile(url_or_path, "MOM_FLX_NABAR_VINT")
-    momvintup_file = get_ofile(url_or_path, "MOM_FLX_NABAR_VINT_UP")
+    if isinstance(url_or_path, Path):
+        datadir = url_or_path.parent.parent.parent
+    else:  # url
+        if tmpdir is None:
+            tmpdir = Path()
+        datadir = tmpdir.parent
 
-    ds = load_uvds(url_or_path, raise_download_errors)
+    ufile = get_ofile(url_or_path, datadir / "U_NABAR")
+    momfile = get_ofile(url_or_path, datadir / "MOM_FLX_NABAR")
+    uvint_file = get_ofile(url_or_path, datadir / "U_NABAR_VINT")
+    momvint_file = get_ofile(url_or_path, datadir / "MOM_FLX_NABAR_VINT")
+    momvintup_file = get_ofile(url_or_path, datadir / "MOM_FLX_NABAR_VINT_UP")
+
+    ds = load_uvds(url_or_path, raise_download_errors, tmpdir)
     if ds is None:
         return
     ds = ds.sel(lat=nsbounds)
     ncattrs = ds.attrs
 
     if not ufile.exists():
-        ufile.parent.mkdir(exist_ok=True)
         logging.info(f"not found: {ufile.absolute()}")
         uds = na_mean(ds["U"])
         uds.attrs = ncattrs
@@ -180,7 +207,6 @@ def download_and_process_file(
         uds.to_netcdf(ufile)
 
     if not uvint_file.exists():
-        uvint_file.parent.mkdir(exist_ok=True)
         logging.info(f"not found: {uvint_file.absolute()}")
         uvintds = na_vint(ds["U"], ds["PS"])
         uvintds.attrs = ncattrs
@@ -202,7 +228,6 @@ def download_and_process_file(
     ds.close()
 
     if not momfile.exists():
-        momfile.parent.mkdir(exist_ok=True)
         logging.info(f"not found: {momfile.absolute()}")
         momds = na_mean(emfc)
         momds.attrs = ncattrs
@@ -210,7 +235,6 @@ def download_and_process_file(
         momds.to_netcdf(momfile)
 
     if not momvintup_file.exists():
-        momvintup_file.parent.mkdir(exist_ok=True)
         logging.info(f"not found: {momvintup_file.absolute()}")
         momvintupds = na_vint(emfc)
         momvintupds.attrs = ncattrs
@@ -219,27 +243,24 @@ def download_and_process_file(
 
     if remove_tmp:
         if "://" in str(url_or_path):  # url
-            get_ofile(url_or_path, TMPDIR.name).unlink()
+            get_ofile(url_or_path, tmpdir).unlink()
         else:  # path
             Path(url_or_path).unlink()
 
 
 def test_zonal_mean_daily(era5: bool = False):
-    droot = ROOT.parent / "daily"
     if era5:
-        yrmn = "198001"
-        ld = str(monthrange(int(yrmn[:4]), int(yrmn[4:]))[1])
+        droot = ROOT / "ERA5/daily"
+        yr, mn = (1980, 1)
+        tstr = f"{yr}{mn:02d}0100_{yr}{mn+2:02d}{monthrange(yr,mn+2)[1]}00"
         files_by_var = {
-            "SSTK": f"e5.oper.an.sfc.128_034_sstk.ll025sc.{yrmn}0100_{yrmn}{ld}00.nc",
-            "MTPR": (
-                f"e5.oper.fc.sfc.meanflux.235_055_mtpr.ll025sc.{yrmn}0100_{yrmn}{ld}00.nc"
-            ),
-            "2T": f"e5.oper.an.sfc.128_167_2t.ll025sc.{yrmn}0100_{yrmn}{ld}00.nc",
-            "MSL": f"e5.oper.an.sfc.128_151_msl.ll025sc.{yrmn}0100_{yrmn}{ld}00.nc",
+            "SSTK": f"e5.oper.an.sfc.128_034_sstk.ll025sc.{tstr}.nc",
+            "MTPR": f"e5.oper.fc.sfc.meanflux.235_055_mtpr.ll025sc.{tstr}.nc",
+            "2T": f"e5.oper.an.sfc.128_167_2t.ll025sc.{tstr}.nc",
+            "MSL": f"e5.oper.an.sfc.128_151_msl.ll025sc.{tstr}.nc",
         }
-        for var, file in files_by_var.items():
-            files_by_var[var] = f"{yrmn}/" + file
     else:
+        droot = ROOT / "MERRA2/daily"
         files_by_var = {
             "sst": "630138.sst.oisst-avhrr-v02r01.19820101_19820331.nc",
             "PRECTOT": "MERRA2_100.tavgD_2d_flx_Nx.PRECTOT.198001_198003.nc",
@@ -250,7 +271,9 @@ def test_zonal_mean_daily(era5: bool = False):
         ov = var.upper() + "_NABAR"
         od = droot / ov
         od.mkdir(exist_ok=True)
-        of = od / file.replace("." + var, "." + (ov.lower() if var == "sst" else ov))
+        of = od / file.replace(
+            f".{var}", "." + (ov.lower() if var == "sst" else ov)
+        ).replace(f"_{var.lower()}.", f"_{ov.lower()}.")
         if era5:
             of.parent.mkdir(exist_ok=True)
         inf = (droot / var.upper()) / file
@@ -331,45 +354,49 @@ def plot_var(f: Path):
 
 
 if __name__ == "__main__":
-    files_are_local = True
+    import sys
+
+    files_are_local = len(sys.argv) > 1
+    datadir = ROOT / ("ERA5" if files_are_local else "MERRA2") / "6hrly"
+    tmpdir = datadir / "UV"
 
     urls: Iterable[Path | str]
     if files_are_local:
         urls = sorted(
             f
-            for f in (ROOT / "U").glob("*/*.nc")
+            for f in (datadir / "U").glob("*/*.nc")
             if f.name.split(".")[-2][:4] != "1979"
         )
     else:
-        urlfile = Path(ROOT / "uv_urls.txt")
+        urlfile = Path(datadir / "uv_urls.txt")
         urlfile.stat()
 
         # open URL list
         with open(urlfile, "r") as f:
             urls = f.read().splitlines()
 
-    do_urls = [url for url in urls if not is_url_done(url)]
+    do_urls = [url for url in urls if not is_url_done(url, datadir)]
 
     if DEBUG:
         logging.basicConfig(level=logging.INFO)
         logging.info(f"{len(do_urls)} urls remaining")
         for url in do_urls[:1]:
-            download_and_process_file(url, raise_download_errors=True, remove_tmp=False)
-        # test_zonal_mean_daily(era5=files_are_local)
-        dirs = sorted(ROOT.glob("*_NABAR*/")) + sorted(
-            ROOT.parent.glob("daily/*_NABAR*/")
-        )
+            download_and_process_file(url, tmpdir, raise_download_errors=True)
+        test_zonal_mean_daily(era5=files_are_local)
+        dirs = sorted(
+            datadir.glob("*_NABAR*/" + ("*/" if files_are_local else ""))
+        ) + sorted(datadir.parent.glob("daily/*_NABAR*/"))
         for d in dirs:
             if d.is_dir():
-                plot_var(
-                    next(d.absolute().glob("*/*.nc" if files_are_local else "*.nc"))
-                )
+                plot_var(next(d.absolute().glob("*.nc")))
     else:
         logging.basicConfig(level=logging.WARNING)
         with Pool(20) as p:
             list(
                 tqdm(
-                    p.imap_unordered(download_and_process_file, do_urls, 5),
+                    p.imap_unordered(
+                        partial(download_and_process_file, tmpdir=tmpdir), do_urls, 5
+                    ),
                     total=len(do_urls),
                 )
             )

@@ -7,17 +7,19 @@ import numpy as np
 import xarray as xr
 from utils.xr_tools import Bootstrapper, update_hist
 from calc_EOF import expand_subset, comp_anoms
+from fetch_and_calc_u_budg import fix_era_coords
 
 coordDict = Dict[Hashable, slice]
 
 # reanalysis root
 CODEDIR = Path(__file__).parent
-MERRA_ROOT = CODEDIR.parent / "data"
+ROOT = CODEDIR.parent / "data"
 
 # geographic region of focus
 MODE_SUBSET: Dict[str, coordDict] = {
     "UNAO": {"lat": slice(30.0, 70.0), "lon": slice(-100.0, 30.0)},
 }
+ERA_VARS = ["SSTK", "MSL", "2T", "MTPR"]
 
 
 def regress_EOF(
@@ -44,7 +46,9 @@ def regress_EOF(
 
     # calc anomaly and detrend
     sp_coords = [d for d in Y.dims if d != "time"]
-    Y_detrend = comp_anoms(Y, keep_enso=not remove_ENSO).stack(grid=sp_coords)
+    Y_detrend = comp_anoms(
+        Y, keep_enso=not remove_ENSO, grouper="date", rolling_nday=7
+    ).stack(grid=sp_coords)
 
     # compute regression
     tslice = slice(lag if lag >= 0 else None, lag if lag < 0 else None)
@@ -114,42 +118,69 @@ def regress_EOF(
 def load_data(
     basevar: str,
     mode: str,
+    all_years: bool = False,
 ) -> xr.Dataset:
 
-    files_by_var = {
-        "SLP": "MERRA2.instD_3d_ana_Np.SLP.198001_198003.nc",
-        "TLML": "MERRA2_100.tavg1_2d_flx_Nx.TLML.19800101_19800331.nc",
-        "PRECTOT": "MERRA2_100.tavgD_2d_flx_Nx.PRECTOT.198001_198003.nc",
-        "SST": "630138.sst.oisst-avhrr-v02r01.19820101_19820331.nc",
-    }
+    if all_years:
+        files_by_var = {
+            "TLML": "MERRA2_100.tavg1_2d_flx_Nx.TLML.19800101_20231231.nc",
+            "PRECTOT": "MERRA2_100.tavgD_2d_flx_Nx.PRECTOT.198001_202312.nc",
+            "SLP": "MERRA2.instD_3d_ana_Np.SLP.198001_202312.nc",
+            "SST": "630138.sst.oisst-avhrr-v02r01.19820101_20231231.nc",
+            "SSTK": "e5.oper.an.sfc.128_034_sstk.ll025sc.1979010100_2023123100.nc",
+            "MSL": "e5.oper.an.sfc.128_151_msl.ll025sc.1979010100_2023123100.nc",
+            "2T": "e5.oper.an.sfc.128_167_2t.ll025sc.1979010100_2023123100.nc",
+            "MTPR": (
+                "e5.oper.fc.sfc.meanflux.235_055_mtpr.ll025sc.1979010100_2023123100.nc"
+            ),
+        }
+    else:
+        files_by_var = {
+            "SLP": "MERRA2.instD_3d_ana_Np.SLP.198001_198003.nc",
+            "TLML": "MERRA2_100.tavg1_2d_flx_Nx.TLML.19800101_19800331.nc",
+            "PRECTOT": "MERRA2_100.tavgD_2d_flx_Nx.PRECTOT.198001_198003.nc",
+            "SST": "630138.sst.oisst-avhrr-v02r01.19820101_19820331.nc",
+            "SSTK": "e5.oper.an.sfc.128_034_sstk.ll025sc.1980010100_1980033100.nc",
+            "MSL": "e5.oper.an.sfc.128_151_msl.ll025sc.1980010100_1980033100.nc",
+            "2T": "e5.oper.an.sfc.128_167_2t.ll025sc.1980010100_1980033100.nc",
+            "MTPR": (
+                "e5.oper.fc.sfc.meanflux.235_055_mtpr.ll025sc.1980010100_1980033100.nc"
+            ),
+        }
 
     sub = MODE_SUBSET[mode.split("_")[0]]
 
     # find all needed files
-    fd = MERRA_ROOT / "daily"
+    if all_years:
+        fd = Path(f"~/data/{'ERA5' if basevar in ERA_VARS else 'MERRA2'}/daily")
+    else:
+        fd = ROOT / f"{'ERA5' if basevar in ERA_VARS else 'MERRA2'}/daily" / basevar
 
     # expand dims for interpolation
-    ds = xr.open_dataset((fd / basevar) / files_by_var[basevar])
+    ds = xr.open_dataset(fd / files_by_var[basevar])
     dsattrs = ds.attrs.copy()
     if basevar == "SST":
         new_lon = ds.lon.where(ds.lon <= 180, ds.lon - 360)
         new_lon = new_lon.assign_coords(lon=new_lon.values)
         ds = ds.assign_coords(lon=new_lon)
+    else:
+        ds = fix_era_coords(ds)
     exp_sub = expand_subset(sub, ds)
     ds = ds.isel(exp_sub).squeeze(drop=True)
-    ds = ds.drop_vars("quantization_info", errors="ignore")
+    ds = ds.drop_vars(["quantization_info", "utc_date"], errors="ignore")
 
     extravar_lookup: Dict[str, List[str]] = {"PRECTOT": ["SLP", "TLML"]}
     extravars = extravar_lookup.get(basevar, [])
 
     dslist = [ds]
     for ev in extravars:
-        with xr.open_dataset((fd / ev) / files_by_var[ev]) as eds:
+        ed = fd if all_years else fd.parent / ev
+        with xr.open_dataset(ed / files_by_var[ev]) as eds:
             exp_sub = expand_subset(sub, eds)
             dslist.append(
-                eds.isel(exp_sub)
+                fix_era_coords(eds.isel(exp_sub))
                 .squeeze(drop=True)
-                .drop_vars("quantization_info", errors="ignore")
+                .drop_vars(["quantization_info", "utc_date"], errors="ignore")
             )
 
     ds = xr.merge(dslist, join="override")
@@ -170,7 +201,7 @@ if __name__ == "__main__":
 
     parser = ArgumentParser(description="regress collections of variables against EOFs")
     parser.add_argument(
-        "basevar", help="variables to regress", choices=["PRECTOT", "SST"]
+        "basevar", help="variables to regress", choices=["PRECTOT", "SST"] + ERA_VARS
     )
     parser.add_argument("-r", "--return-range", action="store_true")
     parser.add_argument("--seasons", nargs="+", type=str, default=["ann"])
@@ -179,19 +210,20 @@ if __name__ == "__main__":
     # mode must be in mode_atts
     mode = "UNAO_1D"
     ssn_list: list[str] = args.seasons
-    basevar: Literal["PRECTOT", "SST"] = args.basevar
+    basevar: Literal["PRECTOT", "SST", "MTPR", "SSTK", "MSL", "2T"] = args.basevar
     compute_rng: bool = args.return_range
 
-    fd = MERRA_ROOT / "daily"
+    data_root = ROOT / f"{'ERA5' if basevar in ERA_VARS else 'MERRA2'}"
 
     # set some defaults
     basic_mode = mode.split("_")[0]
-    lags = [10, 14] if basevar == "SST" else [0]
+    lags = [10, 14] if basevar[:3] == "SST" else [0]
     firsttime = "19820101T00" if basevar == "SST" else "19800101T00"
-    lasttime = "19820331T23" if basevar == "SST" else "19800331T23"
+    # lasttime = "19820331T23" if basevar == "SST" else  "19800331T23"
+    lasttime = "20231231T23"
     sub = MODE_SUBSET[basic_mode]
 
-    odir = fd / f"EOFs/regs/{basic_mode}"
+    odir = data_root / f"daily/EOFs/regs/{basic_mode}"
     odir.mkdir(exist_ok=True)
 
     logging.basicConfig(level=logging.INFO)
@@ -199,19 +231,20 @@ if __name__ == "__main__":
 
     # open EOF
     pcnc = next(
-        (MERRA_ROOT / "6hrly/EOFs").glob(
-            f"*{mode}.ann_DJF_MAM_JJA_SON_ONDJFM.19800101_20231231.nc"
+        (data_root / "6hrly/EOFs").glob(
+            f"*{mode}.ann_DJF_MAM_JJA_SON_ONDJFM.19800101*_20231231*.nc"
         )
     )
-    pcds = xr.open_dataset(pcnc).sel(time=slice(firsttime, lasttime))
-    pcds = pcds.coarsen(time=4, coord_func="min").mean()
-    PC = pcds.PC / pcds.PC.std("time", skipna=True)
+    rawPC = xr.open_dataset(pcnc).sel(time=slice(firsttime, lasttime))["PC"]
+    rawPC = rawPC.drop_vars("strftime", errors="ignore")
+    dPC = rawPC.coarsen(time=4, coord_func="min").mean()
+    PC = dPC / dPC.std("time", skipna=True)
 
-    ds = load_data(basevar, mode)
+    ds = load_data(basevar, mode, all_years=int(lasttime[:4]) > 1983)
     source: str = ds.encoding["source"]
     ncattrs: Dict = ds.attrs
 
-    if basevar == "SST":
+    if basevar[:3] == "SST":
         ds = ds.reindex_like(PC.time)
     else:
         # match EOF grid if MERRA2 data, though not strictly necessary
@@ -219,6 +252,7 @@ if __name__ == "__main__":
         ds = match_grid(ds.to_array(), dims=sp_coords, roll_lon=False).to_dataset(
             "variable"
         )
+    sub["time"] = slice(firsttime, lasttime)
     ds = ds.sel(sub)
 
     bootstrap_series = Bootstrapper(

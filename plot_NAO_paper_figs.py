@@ -35,30 +35,57 @@ from utils.plot_utils import (
 )
 from utils.lanczos_filter import lanczos_low_pass
 from calc_nao_budget import llregress
+from fetch_and_calc_u_budg import fix_era_coords
 
 # data files
 CODEDIR = Path(__file__).parent
-root = CODEDIR.parent / "data"
-regdir = root / "daily/EOFs/regs/UNAO/"
-projdir = root / "6hrly/EOFs/projs/NAO/"
-filesuffix = ".ann_DJF_MAM_JJA_SON_ONDJFM.19800101_20231231.nc"
-PCNC = root / f"6hrly/EOFs/MERRA2_100.inst6_3d_ana_Np.UNAO_1D{filesuffix}"
-ATMNC = regdir / "MERRA2_100.tavgD_2d_flx_Nx.UNAO_1D_PRECTOT_ann.19800101_20231231.nc"
-OCNNC = regdir / "630138.sst.UNAO_1D_SST_ann.19820101_20231231.nc"
-SSTNC = root / "daily/SST/630138.sst.oisst-avhrr-v02r01.19820101_19820331.nc"
-UPROJNC = (
-    projdir.parent / f"MERRA2_100.inst6_3d_ana_Np.U_NABAR_VINT_UNAO_1D{filesuffix}"
+merra_root = CODEDIR.parent / "data/MERRA2"
+mregdir = merra_root / "daily/EOFs/regs/UNAO/"
+mprojdir = merra_root / "6hrly/EOFs/projs/NAO/"
+mfilesuffix = ".ann_DJF_MAM_JJA_SON_ONDJFM.19800101_20231231.nc"
+PCNCM = merra_root / f"6hrly/EOFs/MERRA2_100.inst6_3d_ana_Np.UNAO_1D{mfilesuffix}"
+ATMNCM = (
+    mregdir
+    / "MERRA2_100.tavgD_2d_flx_Nx.UNAO_1D_PRECTOT_ann.19800101T00_20231231T23.nc"
 )
-EPNC = projdir.parent / (
-    "MERRA2_100.inst6_3d_ana_Np.MOM_FLX_NABAR_VINT_UP_UNAO_1D" + filesuffix
+OCNNCM = mregdir / "630138.sst.UNAO_1D_SST_ann.19820101T00_20231231T23.nc"
+SSTNCM = merra_root / "daily/SST/630138.sst.oisst-avhrr-v02r01.19820101_19820331.nc"
+UPROJNCM = (
+    mprojdir.parent / f"MERRA2_100.inst6_3d_ana_Np.U_NABAR_VINT_UNAO_1D{mfilesuffix}"
 )
-FULLPROJNCS = sorted(
-    projdir.glob("*.U_NABAR_VINT_UNAO_1D_PC?PC?.ann_ONDJFM.19800101_20231231.nc")
+EPNCM = mprojdir.parent / (
+    "MERRA2_100.inst6_3d_ana_Np.MOM_FLX_NABAR_VINT_UP_UNAO_1D" + mfilesuffix
 )
-MEINC = root / "meiv2.nc"
+FULLPROJNCSM = sorted(
+    mprojdir.glob("*.U_NABAR_VINT_UNAO_1D_PC?PC?.ann_ONDJFM.19800101_20231231.nc")
+)
+era_root = merra_root.parent / "ERA5"
+eregdir = era_root / "daily/EOFs/regs/UNAO/"
+eprojdir = era_root / "6hrly/EOFs/projs/NAO/"
+efilesuffix = ".ann_DJF_MAM_JJA_SON_ONDJFM.1980010100_2023123118.nc"
+PCNCE = era_root / f"6hrly/EOFs/e5.oper.an.pl.128_u_nabar_vint.UNAO_1D{efilesuffix}"
+ATMNCE = eregdir / "e5.oper.UNAO_1D_MTPR_MSL_2T_ann.19800101T00_20231231T23.nc"
+OCNNCE = eregdir / "e5.oper.UNAO_1D_SSTK_ann.19800101T00_20231231T23.nc"
+SSTNCE = (
+    era_root / "daily/SSTK/e5.oper.an.sfc.128_034_sstk.ll025sc.1980010100_1980033100.nc"
+)
+# left off
+UPROJNCE = (
+    eprojdir.parent
+    / f"e5.oper.an.pl.128_u_nabar_vint.u_nabar_vint_UNAO_1D{efilesuffix}"
+)
+EPNCE = eprojdir.parent / (
+    "e5.oper.an.pl.128_u_nabar_vint.mom_flx_nabar_vint_up_UNAO_1D" + efilesuffix
+)
+FULLPROJNCSE = sorted(
+    eprojdir.glob("*.u_nabar_vint_UNAO_1D_PC?PC?.ann_ONDJFM.1980010100_2023123118.nc")
+)
+MEINC = merra_root.parent / "meiv2.nc"
 
-ODIR = CODEDIR.parent / "results/supp_NAO_figs"
-ODIR.mkdir(exist_ok=True)
+MODIR = CODEDIR.parent / "results/supp_NAO_figs"
+MODIR.mkdir(exist_ok=True)
+EODIR = CODEDIR.parent / "results/supp_ERA_NAO_figs"
+EODIR.mkdir(exist_ok=True)
 
 
 # plt.Figure.savefig = svg_savefig
@@ -108,7 +135,10 @@ def compute_tau(
 
 
 def compute_autocorr(
-    PC: xr.DataArray, ssns: Optional[tuple[str]] = None, ndays: int = 60
+    PC: xr.DataArray,
+    ssns: Optional[tuple[str]] = None,
+    ndays: int = 60,
+    era: bool = False,
 ) -> xr.Dataset:
     def xllregress(x, y):
         return xr.apply_ufunc(
@@ -134,7 +164,7 @@ def compute_autocorr(
 
     if ssns is None:
         ssns = ("ann",)
-    EOFs = get_PC_EOF(ssns)["EOF"].sel(pcrank=[0, 1])
+    EOFs = get_PC_EOF(ssns, era=era)["EOF"].sel(pcrank=[0, 1])
     EOFs = EOFs.expand_dims(lag=[0.0])
     # ssns must be hashable, but sel doesn't like tuples for some reason
     EOFsigns = get_EOF_signs(EOFs.sel(season=list(ssns)))
@@ -176,7 +206,7 @@ def intlabs(y: int, x: int) -> str:
 
 
 @lru_cache
-def get_PC_EOF(ssn: Union[str, tuple[str]] = "ann") -> xr.Dataset:
+def get_PC_EOF(ssn: Union[str, tuple[str]] = "ann", era: bool = False) -> xr.Dataset:
     """returns the relevant pc dataset. ssn must be hashable for LRU.
     Need LRU so that we don't have too much IO (seg faulting...)"""
     # even though ssn needs to be hashable for LRU cache, sel
@@ -186,7 +216,7 @@ def get_PC_EOF(ssn: Union[str, tuple[str]] = "ann") -> xr.Dataset:
         selssn = list(ssn)
     else:
         selssn = ssn
-    with xr.open_dataset(PCNC) as ds:
+    with xr.open_dataset(PCNCE if era else PCNCM) as ds:
         subds = ds.sel(season=selssn)
     for d in subds.data_vars:
         subds[d].values.setflags(write=False)
@@ -217,19 +247,29 @@ def get_EOF_signs(emfc_arr: xr.DataArray, reversed: bool = False) -> xr.DataArra
 
 
 @lru_cache
-def setup_regs() -> Tuple[xr.Dataset, xr.Dataset]:
+def setup_regs(era=False) -> Tuple[xr.Dataset, xr.Dataset]:
 
-    def get_landmask():
-        with xr.open_dataset(SSTNC) as maskds:
-            landmask = maskds["sst"].isel(time=0).squeeze(drop=True).notnull()
-        newlon = landmask.lon.where(landmask.lon < 180, landmask.lon - 360)
-        return landmask.assign_coords(lon=newlon.values)
+    def get_landmask() -> xr.DataArray:
+        with xr.open_dataset(SSTNCE if era else SSTNCM) as maskds:
+            landmask = (
+                maskds["SSTK" if era else "sst"]
+                .isel(time=0)
+                .squeeze(drop=True)
+                .notnull()
+            )
+        if era:
+            return fix_era_coords(landmask.to_dataset()).rename(SSTK="sst")["sst"]
+        else:
+            newlon = landmask.lon.where(landmask.lon < 180, landmask.lon - 360)
+            return landmask.assign_coords(lon=newlon.values)
 
-    EOF = get_PC_EOF(("ann",)).squeeze()["EOF"].expand_dims({"lag": [0]})
+    EOF = get_PC_EOF(("ann",), era=era).squeeze()["EOF"].expand_dims({"lag": [0]})
     EOFsigns = get_EOF_signs(EOF)
 
-    with xr.open_dataset(ATMNC) as ads:
+    with xr.open_dataset(ATMNCE if era else ATMNCM) as ads:
         atmds = ads.sel(season="ann", lag=0).squeeze()
+    if era:
+        atmds = atmds.rename(MTPR="PRECTOT", MSL="SLP", VAR_2T="TLML")
     atmds *= EOFsigns
     atmds["PRECTOT"] *= 1000 / RHO_WATER * 3600 * 24
     atmds["PRECTOT"].attrs["units"] = "mm/day"
@@ -237,11 +277,13 @@ def setup_regs() -> Tuple[xr.Dataset, xr.Dataset]:
     atmds["SLP"].attrs["units"] = "hPa"
     atmds["TLML"].attrs["units"] = "K"
 
-    with xr.open_dataset(OCNNC) as ods:
+    with xr.open_dataset(OCNNCE if era else OCNNCM) as ods:
         ocnds = ods.sel(lag=14, season="ann").squeeze()
+    if era:
+        ocnds = ocnds.rename(SSTK="sst")
     ocnds *= EOFsigns
     landmask = get_landmask()
-    ocnds["sst"] = ocnds.sst.where(landmask)
+    ocnds["sst"] = ocnds["sst"].where(landmask)
     ocnds["sst"].attrs["units"] = "K"
     for d in atmds.data_vars:
         atmds[d].values.setflags(write=False)
@@ -252,12 +294,14 @@ def setup_regs() -> Tuple[xr.Dataset, xr.Dataset]:
 
 
 def add_pcrank(ds: xr.Dataset):
-    pcrank_str = ds.encoding["source"].split(".")[2].split("_")[-1]
+    pcrank_str = ds.encoding["source"].split(".")[-4].split("_")[-1]
     return ds.drop_vars("pcrank", errors="ignore").expand_dims(pcrank=[pcrank_str])
 
 
 @lru_cache
-def setup_proj_budg_arr(plotvars: tuple[str], titles: tuple[str]):
+def setup_proj_budg_arr(
+    plotvars: tuple[str], titles: tuple[str], era: bool = False
+) -> xr.DataArray:
     # compute_tau
     mzds = get_mz_series()
     t1 = compute_tau(mzds["U"].sel(pcrank=0).values, mzds["EMFC"].sel(pcrank=0).values)[
@@ -267,7 +311,7 @@ def setup_proj_budg_arr(plotvars: tuple[str], titles: tuple[str]):
         0
     ]
     with xr.open_mfdataset(
-        FULLPROJNCS,
+        FULLPROJNCSE if era else FULLPROJNCSM,
         preprocess=add_pcrank,
         concat_dim="pcrank",
         decode_times=False,
@@ -290,8 +334,8 @@ def setup_proj_budg_arr(plotvars: tuple[str], titles: tuple[str]):
     return plot_arr
 
 
-def setup_complex_trajs(lfreq: float = 1 / 160) -> List[np.ndarray]:
-    pcds = get_PC_EOF(("ann",)).squeeze()
+def setup_complex_trajs(lfreq: float = 1 / 160, era: bool = False) -> List[np.ndarray]:
+    pcds = get_PC_EOF(("ann",), era=era).squeeze()
     EOFsign = get_EOF_signs(pcds.EOF.expand_dims({"lag": [0]}))
     PCs: xr.DataArray = (pcds.PC / pcds.PC.std("time")).sel(pcrank=[0, 1]) * EOFsign
 
@@ -313,17 +357,17 @@ def setup_complex_trajs(lfreq: float = 1 / 160) -> List[np.ndarray]:
 
 
 @lru_cache
-def get_mz_series() -> xr.Dataset:
-    with xr.open_dataset(UPROJNC) as ds:
+def get_mz_series(era: bool = False) -> xr.Dataset:
+    with xr.open_dataset(UPROJNCE if era else UPROJNCM) as ds:
         z = ds["U"].sel(season="ann")
-    with xr.open_dataset(EPNC) as ds:
+    with xr.open_dataset(EPNCE if era else EPNCM) as ds:
         m = ds["EMFC"].sel(season="ann") * 4 / 8.5 * 24 * 3600
     m.values.setflags(write=False)
     z.values.setflags(write=False)
     return xr.merge([z, m])
 
 
-def plot_proj_budg(save: bool = False, mask_insig: bool = False):
+def plot_proj_budg(*, save: bool = False, mask_insig: bool = False, era: bool = False):
     plotvars = ("du_dt", "FULL_EMFC", "resid", "fric")
     titles = ("dz/dt", "m", "X", r"$-$z/$\tau$")
     colors = ["k", "#B6617F", "#FBB33D", "#FBB33D"]
@@ -332,13 +376,13 @@ def plot_proj_budg(save: bool = False, mask_insig: bool = False):
     if save:
         mpl.use("Agg")
 
-    plot_arr = setup_proj_budg_arr(plotvars, titles)
+    plot_arr = setup_proj_budg_arr(plotvars, titles, era=era)
     line_arr = plot_arr.sel(season="ann", pcrank=["PC1PC1", "PC2PC2"]).assign_coords(
         pcrank=["EOF 1", "EOF 2"]
     )
     if mask_insig:
         rng_arr = setup_proj_budg_arr(
-            tuple(v + "_rng" for v in plotvars[:-1]), titles[:-1]
+            tuple(v + "_rng" for v in plotvars[:-1]), titles[:-1], era=era
         )
         rline_arr = rng_arr.sel(
             season="ann", pcrank=["PC1PC1", "PC2PC2"]
@@ -437,12 +481,12 @@ def plot_proj_budg(save: bool = False, mask_insig: bool = False):
     fig.tight_layout()
     plt.subplots_adjust(bottom=0.17)
     if save:
-        fig.savefig(ODIR / "UNAO_projs_1D_budg.png")
+        fig.savefig((EODIR if era else MODIR) / "UNAO_projs_1D_budg.png")
     else:
         return
 
 
-def plot_regs(save: bool = False, mask_insig: bool = False):
+def plot_regs(*, save: bool = False, mask_insig: bool = False, era: bool = False):
 
     def pad_zero(arr: np.ndarray) -> np.ndarray:
         darr = arr[1] - arr[0]
@@ -454,7 +498,7 @@ def plot_regs(save: bool = False, mask_insig: bool = False):
             ],
         )
 
-    atmds, ocnds = setup_regs()
+    atmds, ocnds = setup_regs(era=era)
 
     if save:
         mpl.use("Agg")
@@ -571,16 +615,16 @@ def plot_regs(save: bool = False, mask_insig: bool = False):
             lbl.remove()
     fig.tight_layout()
     if saving:
-        fig.savefig(ODIR / "UNAO_regs_2D.png")
+        fig.savefig((EODIR if era else MODIR) / "UNAO_regs_2D.png")
     else:
         return
 
 
-def plot_tau(pltcut: float = 1 / 5, save: bool = False):
+def plot_tau(*, pltcut: float = 1 / 5, save: bool = False, era: bool = False):
 
     plt.Axes.colorscatter = colorscatter
 
-    mzds = get_mz_series()
+    mzds = get_mz_series(era=era)
     z1 = mzds.U.sel(pcrank=0)
     z2 = mzds.U.sel(pcrank=1)
     m1 = mzds.EMFC.sel(pcrank=0)
@@ -663,7 +707,7 @@ def plot_tau(pltcut: float = 1 / 5, save: bool = False):
 
     if save:
         for i, fig in enumerate(figs):
-            fig.savefig(ODIR / f"UNAO_1D_tau{i+1}_validation.png")
+            fig.savefig((EODIR if era else MODIR) / f"UNAO_1D_tau{i+1}_validation.png")
     else:
         return
 
@@ -760,6 +804,7 @@ def compute_cross_EOF(
     return_range: bool = False,
     daily: bool = False,
     cross_fdbk=True,
+    era: bool = False,
 ):
     def printB(B: xr.Dataset, B_span: Optional[xr.Dataset] = None):
         is_prop = (B["b11"] - B["b22"]) ** 2 < -4 * B["b12"] * B["b21"]
@@ -775,12 +820,12 @@ def compute_cross_EOF(
             print(line)
         return
 
-    pcds = get_PC_EOF().sel(pcrank=[0, 1])
+    pcds = get_PC_EOF(era=era).sel(pcrank=[0, 1])
     EOFsign = get_EOF_signs(pcds.EOF.expand_dims({"lag": [0.0]}))
     PCs = pcds["PC"] * EOFsign.drop_vars("lag")
     PCs /= PCs.std("time")
 
-    mzds = get_mz_series().sel(time=PCs.time)
+    mzds = get_mz_series(era=era).sel(time=PCs.time, pcrank=[0, 1]) * EOFsign
     pc1 = PCs.sel(pcrank=0)
     pc2 = PCs.sel(pcrank=1)
     z1 = mzds["U"].sel(pcrank=0)
@@ -846,6 +891,7 @@ def compute_cross_EOF(
 
 
 def make_autocorr_plots(
+    *,
     seasonal=False,
     ndays=50,
     fig=None,
@@ -853,17 +899,18 @@ def make_autocorr_plots(
     save: bool = False,
     mask_insig: bool = False,
     legkwargs: Optional[Dict] = None,
+    era: bool = False,
 ):
     ssns = ("ann",) if not seasonal else ("ONDJFM",)
     if not seasonal:
         save = False
-    pcds = get_PC_EOF(ssns)
+    pcds = get_PC_EOF(ssns, era=era)
     PC = pcds["PC"]
-    slopeds = compute_autocorr(PC, ssns=ssns, ndays=ndays)
+    slopeds = compute_autocorr(PC, ssns=ssns, ndays=ndays, era=era)
     if mask_insig:
         warnings.simplefilter("ignore", RuntimeWarning)
         boot_autocorr = Bootstrapper(compute_autocorr, nprocs=4, series_size=365 * 80)
-        slopeds_rng = boot_autocorr((PC,), ssns=ssns, ndays=ndays)
+        slopeds_rng = boot_autocorr((PC,), ssns=ssns, ndays=ndays, era=era)
         slope_is_sig = (slopeds_rng.slope.sel(bsq=0.95) < 0) | (
             slopeds_rng.slope.sel(bsq=0.05) > 0
         )
@@ -980,13 +1027,17 @@ def make_autocorr_plots(
         # fig.tight_layout()
         plt.subplots_adjust(bottom=0.2, top=0.88, left=0.12, right=0.97)
         if save:
-            fig.savefig(ODIR / f"UNAO_1D_autocorrs_{'_'.join(ssns)}.png")
+            fig.savefig(
+                (EODIR if era else MODIR) / f"UNAO_1D_autocorrs_{'_'.join(ssns)}.png"
+            )
         else:
             return
 
 
-def plot_autocorr_trajs(mask_insig: bool = False, save: bool = False):
-    trajs = setup_complex_trajs()
+def plot_autocorr_trajs(
+    *, mask_insig: bool = False, save: bool = False, era: bool = False
+):
+    trajs = setup_complex_trajs(era=era)
     x = np.angle(np.concatenate(trajs), deg=True)
     x_mid = np.angle(
         np.concatenate([0.5 * (traj[1:] + traj[:-1]) for traj in trajs]), deg=True
@@ -1013,6 +1064,7 @@ def plot_autocorr_trajs(mask_insig: bool = False, save: bool = False):
         pcode=gs,
         mask_insig=mask_insig,
         legkwargs={"bbox_to_anchor": (0.25 + 0.01, 0.03)},
+        era=era,
     )
     with plt.rc_context({"font.size": 8}):
         ax2 = fig.add_subplot(gs[1], projection="polar")
@@ -1078,7 +1130,7 @@ def plot_autocorr_trajs(mask_insig: bool = False, save: bool = False):
         labs = fig.label_panels(wpad=0.1, hpad=0.1)
         labs[-1].remove()
     if save:
-        fig.savefig(ODIR / "UNAO_1D_autocorr_trajs.png")
+        fig.savefig((EODIR if era else MODIR) / "UNAO_1D_autocorr_trajs.png")
     else:
         return
 
@@ -1094,29 +1146,49 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "num",
-        help="the number of the function to run",
+        help="the number of the function to run: "
+        + ", ".join(
+            [
+                "0 - plot_tau",
+                "1 - plot_proj_budg",
+                "2 - plot_regs",
+                "3 - Table 1",
+                "4 - Table 1 -- b_{ij}=0",
+                "5 - make_autocorr_plots",
+                "6 - plot_autocorr_trajs",
+            ]
+        ),
         type=int,
         choices=list(range(7)),
     )
-    FLAG = parser.parse_args().num
+    parser.add_argument(
+        "--era", help="compute for ERA5 data instead of MERRA2", action="store_true"
+    )
+    args = parser.parse_args()
+    FLAG = args.num
+    do_era = args.era
 
     # cannot run all funcs simultaneously, seg faults if other funcs run prior...
     if FLAG == 0:
-        plot_tau(save=saving)
+        plot_tau(save=saving, era=do_era)
     if FLAG == 1:
-        plot_proj_budg(save=saving, mask_insig=True)
+        plot_proj_budg(save=saving, mask_insig=True, era=do_era)
     if FLAG == 2:
-        plot_regs(save=saving, mask_insig=False)
+        plot_regs(save=saving, mask_insig=False, era=do_era)
     if FLAG == 3:
         print("Table 1")
-        compute_cross_EOF(make_figs=False, return_range=True, cross_fdbk=True)
+        compute_cross_EOF(
+            make_figs=False, return_range=True, cross_fdbk=True, era=do_era
+        )
     if FLAG == 4:
         print("\n" + r"Table 1 -- b_{ij}=0")
-        compute_cross_EOF(make_figs=False, return_range=True, cross_fdbk=False)
+        compute_cross_EOF(
+            make_figs=False, return_range=True, cross_fdbk=False, era=do_era
+        )
     if FLAG == 5:
-        make_autocorr_plots(seasonal=True, mask_insig=True, save=saving)
+        make_autocorr_plots(seasonal=True, mask_insig=True, save=saving, era=do_era)
     if FLAG == 6:
-        plot_autocorr_trajs(mask_insig=True, save=saving)
+        plot_autocorr_trajs(mask_insig=True, save=saving, era=do_era)
 
     if not saving:
         plt.show()

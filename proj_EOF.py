@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # coding: utf-8
-from typing import Optional
+from typing import Callable, Hashable, Literal, Optional, Sequence
 import numpy as np
 import xarray as xr
 import logging
@@ -10,25 +10,44 @@ from threadpoolctl import threadpool_limits
 from calc_EOF import expand_subset
 from utils.xr_tools import update_hist, OpenParams
 from utils.calc_emfc import match_grid
+from functools import partial
 
 # globals
 MODE = "UNAO_1D"
 
 CODEDIR = Path(__file__).parent
-ROOT = CODEDIR.parent / "data/6hrly"
+ROOT = CODEDIR.parent / "data"
 CFTIME_CODER = xr.coders.CFDatetimeCoder(True)
-MNC = next(ROOT.glob(f"EOFs/*{MODE}.ann_DJF_MAM_JJA_SON_ONDJFM.19800101_20231231.nc"))
-with xr.open_dataset(MNC, decode_times=CFTIME_CODER) as ds:
-    EOF: xr.DataArray = ds["EOF"]
-
-SUBSET = {
-    c: slice(EOF[c].min().values.item(), EOF[c].max().values.item())
-    for c in EOF.dims
-    if c not in ["season", "pcrank"]
-}
 
 
-def projX(X: np.ndarray, e: np.ndarray, W: Optional[np.ndarray] = None) -> np.ndarray:
+def get_pcnc(dataset: Literal["MERRA2", "ERA5"]) -> Path:
+    return next(
+        (ROOT / f"{dataset}/6hrly/EOFs/").glob(
+            f"*{MODE}.ann_DJF_MAM_JJA_SON_ONDJFM.19800101*_20231231*.nc"
+        )
+    )
+
+
+def get_subset_from_EOF(EOF: xr.DataArray) -> dict[Hashable, slice]:
+    return {
+        c: slice(EOF[c].min().values.item(), EOF[c].max().values.item())
+        for c in EOF.dims
+        if c not in ["season", "pcrank"]
+    }
+
+
+def hilbert_inner(
+    f: np.ndarray, g: np.ndarray, x: np.ndarray, axis: int = -1
+) -> np.ndarray:
+    return np.trapz(f * g, x, axis=axis)
+
+
+def projX(
+    X: np.ndarray,
+    e: np.ndarray,
+    W: Optional[np.ndarray] = None,
+    inner_prod: Callable[[np.ndarray, np.ndarray], np.ndarray] = np.inner,
+) -> np.ndarray:
     """
     project an array onto a basis, potentially with weighting
 
@@ -65,12 +84,14 @@ def projX(X: np.ndarray, e: np.ndarray, W: Optional[np.ndarray] = None) -> np.nd
                 ), "Weight matrix must be aligned with basis vector"
                 W = np.diag(W)
 
-        norm = np.sqrt(np.inner(e, W @ e))
-        projX = (X @ W @ e) / norm
+        norm = np.sqrt(inner_prod(e, W @ e))
+        projX = inner_prod(X, W @ e) / norm
     return projX
 
 
-def proj_EOF(dset: xr.Dataset, EOF: xr.DataArray, interpolate=False) -> xr.Dataset:
+def proj_EOF(
+    dset: xr.Dataset, EOF: xr.DataArray, interpolate=False, l2norm: bool = False
+) -> xr.Dataset:
     """
     project a dataset onto an EOF spatial basis to get timeseries
 
@@ -90,19 +111,20 @@ def proj_EOF(dset: xr.Dataset, EOF: xr.DataArray, interpolate=False) -> xr.Datas
     with ProgressBar():
         dset.load()
 
+    subset = get_subset_from_EOF(EOF)
     if interpolate:
         match_arr = match_grid(
             dset.to_array(),
             dims=[d for d in dset.dims if (d != "time") and (dset[d].size > 3)],
         )
         try:
-            subdset = match_arr.to_dataset(dim="variable").sel(SUBSET)
+            subdset = match_arr.to_dataset(dim="variable").sel(subset)
         except TypeError:
             subdset = (
-                match_arr.expand_dims("variable").to_dataset("variable").sel(SUBSET)
+                match_arr.expand_dims("variable").to_dataset("variable").sel(subset)
             )
     else:
-        subdset = dset.sel(SUBSET)
+        subdset = dset.sel(subset)
 
     if ("U_vint" in subdset.data_vars) or ("U" in subdset.data_vars):
         uvar = "U" if "U" in subdset.data_vars else "U_vint"
@@ -136,6 +158,9 @@ def proj_EOF(dset: xr.Dataset, EOF: xr.DataArray, interpolate=False) -> xr.Datas
         {"grid": [d for d in sp_coords if d != "lon"]}
     ).load()
     flat_EOF = EOF.stack({"grid": sp_coords})
+    grid = np.asarray(
+        xr.align(flat_dset, flat_EOF["grid"])[1].values.tolist()
+    ).squeeze()
 
     ssn_dsets: list[xr.Dataset] = []
     for ssn in EOF["season"].values:
@@ -149,6 +174,9 @@ def proj_EOF(dset: xr.Dataset, EOF: xr.DataArray, interpolate=False) -> xr.Datas
                 flat_weight,
                 input_core_dims=[["grid"], ["grid"], ["grid"]],
                 output_core_dims=[[]],
+                kwargs={
+                    "inner_prod": np.inner if l2norm else partial(hilbert_inner, x=grid)
+                },
             )
             pc_dsets.append(proj_dset.expand_dims({"pcrank": [ipc]}))
         ssn_dsets.append(
@@ -163,33 +191,61 @@ def proj_EOF(dset: xr.Dataset, EOF: xr.DataArray, interpolate=False) -> xr.Datas
     return out_dset
 
 
-def wrap(nc: Path, interpolate: bool = False):
-    var = nc.name.split(".")[3]
-    odir = ROOT / f"EOFs/projs/{var}_{MODE}"
+def wrap(
+    nc_or_list: Path | Sequence[Path],
+    interpolate: bool = False,
+    dataset: Literal["MERRA2", "ERA5"] = "MERRA2",
+) -> Path:
+    is_path = isinstance(nc_or_list, Path)
+    nc0 = nc_or_list if is_path else nc_or_list[0]
+    var = (
+        nc0.name.split(".")[-3 if dataset == "MERRA2" else -4]
+        .replace("128_", "")
+        .upper()
+    )
+    pcnc = get_pcnc(dataset)
+    with xr.open_dataset(pcnc, decode_times=CFTIME_CODER) as ds:
+        EOF: xr.DataArray = ds["EOF"]
+    odir = pcnc.parent / f"projs/{var}_{MODE}"
     odir.mkdir(exist_ok=True)
 
     # open data
-    ncout = odir / nc.name.replace(f".{var}.", f".{var}_{MODE}.")
+    ncout = odir / nc0.name.replace(f".{var}.", f".{var}_{MODE}.").replace(
+        f"_{var.lower()}.", f"_{var.lower()}_{MODE}."
+    )
     logging.basicConfig(level=logging.INFO)
     logging.info("computing " + ncout.name)
 
-    dset: xr.Dataset = xr.open_dataset(nc, decode_times=CFTIME_CODER)
-    exp_sub = expand_subset(SUBSET, dset)
+    ds0: xr.Dataset = xr.open_dataset(nc0, decode_times=CFTIME_CODER, chunks={})
+    if is_path or (len(nc_or_list) == 1):
+        dset = ds0
+    else:
+        kwargs: OpenParams = {
+            "chunks": {},
+            "join": "override",
+            "concat_dim": "time",
+            "decode_times": CFTIME_CODER,
+            "combine": "nested",
+            "parallel": True,
+        }
+        dset = xr.open_mfdataset(nc_or_list, **kwargs)
     dset = dset.drop_vars("quantization_info", errors="ignore")
 
+    exp_sub = expand_subset(get_subset_from_EOF(EOF), ds0)
     out_dset = proj_EOF(dset.isel(exp_sub), EOF, interpolate=interpolate)
 
     # save/tweak attributes
-    ncattrs = dset.attrs
+    ncattrs = ds0.attrs
     update_hist(ncattrs, "projection computed")
     out_dset.attrs = ncattrs
-    time_enc = dset["time"].encoding
+    time_enc = ds0["time"].encoding
     time_enc.setdefault("calendar", "gregorian")
     out_dset["time"].encoding.update(time_enc)
 
     out_dset.to_netcdf(ncout)
 
     logging.info(ncout.name + " computed!")
+    return ncout
 
 
 if __name__ == "__main__":
@@ -197,7 +253,6 @@ if __name__ == "__main__":
     from tqdm import tqdm
     import dask
     from argparse import ArgumentParser
-    from functools import partial
 
     parser = ArgumentParser(
         description="project the variable onto the EOF spatial pattern"
@@ -218,6 +273,9 @@ if __name__ == "__main__":
         help="loop over files using multiprocessing",
         action="store_true",
     )
+    parser.add_argument(
+        "--era", action="store_true", help="compute for ERA5 data instead of MERRA2"
+    )
     args = parser.parse_args()
 
     var = args.var
@@ -227,60 +285,41 @@ if __name__ == "__main__":
     interpolate = args.interpolate  # EOF is on EMFC grid
     parallel = args.parallel
     ncores = args.ncores
+    dataset = "ERA5" if args.era else "MERRA2"
+    var = var.lower() if args.era else var.upper()
 
-    odir = ROOT / "EOFs/projs"
+    datadir = ROOT / f"{dataset}/6hrly/"
+    odir = datadir / "EOFs/projs"
     odir.mkdir(exist_ok=True)
 
     # open data
-    ncout = odir / (MNC.name.replace(f"{MODE}.", f"{var}_{MODE}."))
+    ncout = odir / (get_pcnc(dataset).name.replace(f"{MODE}.", f"{var}_{MODE}."))
 
-    # ncin = sorted((ROOT / f"{var}/").glob(f"M*.{var}.*.nc"))
-    ncin = [ROOT / f"MERRA2_100.inst6_3d_ana_Np.{var}.19800101_20231231.nc"]
+    # ncin = sorted((ROOT / f"{var.upper()}/").glob(f"M*.{var}.*.nc"))
+    ncin = {
+        "ERA5": [datadir / f"e5.oper.an.pl.128_{var}.ll025uv.1980010100_2023123118.nc"],
+        "MERRA2": [datadir / f"MERRA2_100.inst6_3d_ana_Np.{var}.19800101_20231231.nc"],
+    }[dataset]
 
     if parallel:
         with Pool(ncores) as pool:
-            list(
+            ncouts = list(
                 tqdm(
-                    pool.imap_unordered(partial(wrap, interpolate=interpolate), ncin),
+                    pool.imap_unordered(
+                        partial(wrap, interpolate=interpolate, dataset=dataset), ncin
+                    ),
                     total=len(ncin),
                     ascii=True,
                 )
             )
-        # for nc in ncin[:1]:
-        # wrap(nc)
-        ncouts = sorted(odir.glob(f"{var}_{MODE}/M*.{var}_{MODE}.*.nc"))
+        ncouts.sort()
         ds = xr.open_mfdataset(ncouts, concat_dim="time")
         ds.to_netcdf(ncout)
     else:
         dask.config.set(num_workers=ncores)
-        logging.basicConfig(level=logging.INFO)
-        logging.info("computing " + ncout.name)
-        kwargs: OpenParams = {
-            "chunks": {},
-            "join": "override",
-            "concat_dim": "time",
-            "decode_times": CFTIME_CODER,
-            "combine": "nested",
-            "parallel": True,
-        }
-        ds0 = xr.open_dataset(ncin[0], decode_times=CFTIME_CODER, chunks={})
-        exp_sub = expand_subset(SUBSET, ds0)
-
-        if len(ncin) > 1:
-            dset = xr.open_mfdataset(ncin, **kwargs).isel(exp_sub)
-        else:
-            dset = ds0.isel(exp_sub)
-        dset = dset.drop_vars("quantization_info", errors="ignore")
-        out_dset = proj_EOF(dset, EOF, interpolate=interpolate)
-
-        # save/tweak attributes
-        ncattrs = ds0.attrs
-        update_hist(ncattrs, "projection computed")
-        out_dset.attrs = ncattrs
-        time_enc = ds0["time"].encoding
-        time_enc.setdefault("calendar", "gregorian")
-        out_dset["time"].encoding.update(time_enc)
-
-        out_dset.to_netcdf(ncout)
-
-        logging.info(ncout.name + " computed!")
+        tmpfile = wrap(ncin, interpolate=interpolate, dataset=dataset)
+        tmpfile.rename(ncout)
+        try:
+            tmpfile.parent.rmdir()
+        except OSError:
+            pass

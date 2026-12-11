@@ -8,6 +8,7 @@ import xarray as xr
 from scipy.stats import linregress
 from scipy.signal import correlate, correlation_lags
 from utils.xr_tools import Bootstrapper
+import sys
 
 # from threadpoolctl import threadpool_limits
 
@@ -61,33 +62,47 @@ if __name__ == "__main__":
     mode = "UNAO_1D"
     var = "U_NABAR_VINT"
     seasons = ["ann", "ONDJFM"]  # , "MAMJJASON"]
-    years = "19800101_20231231"
+    years = "19800101*_20231231*"
     lagwidth = 30
     regress = True
 
     logging.basicConfig(level=logging.INFO)
 
+    dataset = "MERRA2" if len(sys.argv) == 1 else sys.argv[1]
+
     base_mode = mode.split("_")[0][-3:]
-    datadir = Path(__file__).parent.parent / "data"
+    datadir = Path(__file__).parent.parent / f"data/{dataset}"
     fd = datadir / "6hrly/EOFs/"
     odir = fd / f"projs/{base_mode}/"
     odir.mkdir(parents=True, exist_ok=True)
 
     ssnstr = "ann_DJF_MAM_JJA_SON_ONDJFM"
+    fixcase = str.upper if dataset == "MERRA2" else str.lower
+    var = fixcase(var)
     varnc = next(fd.glob(f"projs/*{var}_{mode}.{ssnstr}.{years}.nc"))
     fdset = xr.open_dataset(varnc)
 
-    if var == "U_NABAR_VINT":
+    if var.upper() == "U_NABAR_VINT":
         flxdset = xr.open_dataset(
-            next(fd.glob(f"projs/*MOM_FLX_NABAR_VINT_{mode}.{ssnstr}.{years}.nc"))
+            next(
+                fd.glob(
+                    f"projs/*{fixcase('MOM_FLX_NABAR_VINT')}_{mode}.{ssnstr}.{years}.nc"
+                )
+            )
         )[["EMFC"]].rename(EMFC="FULL_EMFC")
         flxup = xr.open_dataset(
-            next(fd.glob(f"projs/*MOM_FLX_NABAR_VINT_UP_{mode}.{ssnstr}.{years}.nc"))
+            next(
+                fd.glob(
+                    f"projs/*{fixcase('MOM_FLX_NABAR_VINT_UP')}_{mode}.{ssnstr}.{years}.nc"
+                )
+            )
         )["EMFC"]
         fdset = xr.merge([fdset, flxdset, flxup])
     else:
         if "U" not in fdset:
-            udset = xr.open_dataset(next(fd.glob(f"projs/*U_VINT_{mode}.*{years}.nc")))
+            udset = xr.open_dataset(
+                next(fd.glob(f"projs/*{fixcase('U_VINT')}_{mode}.*{years}.nc"))
+            )
             fdset = xr.merge([fdset, udset])
 
     pcdset = xr.open_dataset(next(fd.glob(f"*{mode}.{ssnstr}.{years}.nc"))).sel(

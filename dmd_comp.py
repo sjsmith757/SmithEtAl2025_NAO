@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 # coding: utf-8
+import sys
 from typing import Any, Literal, Optional, Sequence, overload
 import matplotlib as mpl
 import xarray as xr
@@ -19,7 +20,6 @@ from calc_EOF import comp_anoms
 CODEDIR = Path(__file__).parent
 ROOT = CODEDIR.parent / "data"
 MEINC = ROOT / "meiv2.nc"
-UNC = ROOT / "6hrly/MERRA2_100.inst6_3d_ana_Np.U_NABAR_VINT.19800101_20231231.nc"
 
 warnings.filterwarnings(action="ignore", category=FutureWarning)
 plt.Figure.label_panels = label_panels
@@ -88,8 +88,9 @@ def phase_comp(
             "phase",
         )
 
-    arr_anoms = comp_anoms(arr)
-    arr_anoms = lanczos_low_pass(comp_anoms(arr), filt, 1201, nsymm_years=2)
+    arr_anoms = lanczos_low_pass(
+        comp_anoms(arr, grouper="date", rolling_nday=7), filt, 1201, nsymm_years=2
+    )
     arr_anoms = sel_season(arr_anoms, [1, 2, 3, 10, 11, 12])
     phase = xr.apply_ufunc(np.angle, u_ts, kwargs={"deg": True})
     phase = phase.where(phase > 0, phase + 360).sel(time=arr_anoms.time)
@@ -160,32 +161,66 @@ if __name__ == "__main__":
     show_diagnostics = False
     save = True
     polar_format = True
+    do_era = False
+    if len(sys.argv) > 1:
+        do_era = sys.argv[1].upper()[:3] == "ERA"
 
-    ncs_by_var = {
-        "SLP": ROOT / "daily/MERRA2.instD_3d_ana_Np.SLP_NABAR.198001_202312.nc",
-        "TLML": ROOT
-        / "daily/MERRA2_100.tavg1_2d_flx_Nx.TLML_NABAR.19800101_20231231.nc",
-        "PRECTOT": ROOT
-        / "daily/MERRA2_100.tavgD_2d_flx_Nx.PRECTOT_NABAR.198001_202312.nc",
-        "sst": ROOT / "daily/630138.sst_nabar.oisst-avhrr-v02r01.19820101_20231231.nc",
-    }
+    if do_era:
+        ncs_by_var = {
+            "SLP": "e5.oper.an.sfc.128_151_msl_nabar.ll025sc.1979010100_2023123100.nc",
+            "TLML": (
+                "e5.oper.an.sfc.128_167_2t_nabar.ll025sc.1979010100_2023123100.nc"
+            ),
+            "PRECTOT": (
+                "e5.oper.fc.sfc.meanflux.235_055_mtpr_nabar.ll025sc.1979010100_2023123100.nc"
+            ),
+            "sst": (
+                "e5.oper.an.sfc.128_034_sstk_nabar.ll025sc.1979010100_2023123100.nc"
+            ),
+        }
+        unc = (
+            "ERA5/6hrly/e5.oper.an.pl.128_u_nabar_vint.ll025uv.1980010100_2023123118.nc"
+        )
+    else:
+        ncs_by_var = {
+            "SLP": "MERRA2.instD_3d_ana_Np.SLP_NABAR.198001_202312.nc",
+            "TLML": ("MERRA2_100.tavg1_2d_flx_Nx.TLML_NABAR.19800101_20231231.nc"),
+            "PRECTOT": ("MERRA2_100.tavgD_2d_flx_Nx.PRECTOT_NABAR.198001_202312.nc"),
+            "sst": ("630138.sst_nabar.oisst-avhrr-v02r01.19820101_20231231.nc"),
+        }
+        unc = (
+            "MERRA2/6hrly/MERRA2_100.inst6_3d_ana_Np.U_NABAR_VINT.19800101_20231231.nc"
+        )
+    dmdnc = ROOT / unc.replace("NABAR_VINT", "DMD").replace("nabar_vint", "dmd")
     attrs_by_var = {
         "SLP": {"units": "hPa", "long_name": "sea-level pressure"},
         "PRECTOT": {"units": "mm/day", "long_name": "precipitation"},
         "sst": {"units": "K", "long_name": "SST"},  # lag added later
         "TLML": {"units": "K", "long_name": "surface temperature"},
     }
-
     u = (
-        xr.open_dataset(UNC)["U"]
+        xr.open_dataset(ROOT / unc)["U"]
         .sel(lat=slice(10, 80))
         .coarsen(time=4, coord_func="min")
         .mean()
     )
-    eigs, zarr, u_ts = xr_dmd(comp_anoms(u.sel(lat=slice(15, 75))), lag=12, n=0.95)
-    print(f"{u_ts.mode.size} modes found")
-    print(f"decay timescale: {1 / eigs[0].real.values:.2f} days")
-    print(f"period: {2 * np.pi / eigs[0].imag.values:.1f} days")
+    if dmdnc.exists():
+        dmdds = xr.open_dataset(dmdnc, auto_complex=True)
+        eigs = dmdds["DyEvals"]
+        zarr = dmdds["DyModes"]
+        u_ts = dmdds["DySeries"].coarsen(time=4, coord_func="min").mean()
+    else:
+        u_anom = comp_anoms(u.sel(lat=slice(15, 75)), grouper="date", rolling_nday=7)
+        eigs, zarr, u_ts = xr_dmd(u_anom, lag=12, n=0.95)
+        print(f"{u_ts.mode.size} modes found")
+        print(f"decay timescale: {1 / eigs[0].real.values:.2f} days")
+        print(f"period: {2 * np.pi / eigs[0].imag.values:.1f} days")
+    if "lev" in zarr.dims:
+        signZ = -np.sign(
+            zarr.sel(lat=37.5, lev=250, method="nearest").reset_coords(drop=True)
+        )
+        zarr = zarr * signZ
+        u_ts = u_ts * signZ
     u_ts1 = u_ts.sel(mode=0)
     u_ts1 = lanczos_low_pass(u_ts1, 1 / 15, 1201, nsymm_years=2)
     u_ts1 = sel_season(u_ts1, [1, 2, 3, 10, 11, 12])
@@ -215,8 +250,20 @@ if __name__ == "__main__":
     cmaps = [plt.cm.RdBu_r, plt.cm.RdBu_r, plt.cm.BrBG, plt.cm.RdBu_r]
     comps: list[xr.DataArray] = []
     comp_sigs: list[xr.DataArray] = []
-    for var in ncs_by_var:
-        arr = xr.open_dataset(ncs_by_var[var])[var].squeeze()
+    for var, file in ncs_by_var.items():
+        ds = xr.open_dataset(
+            ROOT / f"{'ERA5' if do_era else 'MERRA2'}/daily" / file
+        ).sel(time=slice("1980-01-01", "2023-12-31"))
+        if do_era:
+            era_name_by_merra = {
+                "PRECTOT": "MTPR",
+                "TLML": "VAR_2T",
+                "SLP": "MSL",
+                "sst": "SSTK",
+            }
+            arr = ds.rename({era_name_by_merra[var]: var})[var].squeeze()
+        else:
+            arr = ds[var].squeeze()
         arr = arr.assign_coords(time=arr.time.values.astype("<M8[D]").astype("<M8[ns]"))
         offset: int = 0
         if var == "PRECTOT":
@@ -352,6 +399,8 @@ if __name__ == "__main__":
         formatstr = "polar" if polar_format else "rect"
         od = CODEDIR.parent / "results/paper_NAO_figs"
         od.mkdir(exist_ok=True)
-        plt.savefig(od / f"MERRA2.DMD_phase_comp_{formatstr}.png")
+        plt.savefig(
+            od / f"{'ERA5' if do_era else 'MERRA2'}.DMD_phase_comp_{formatstr}.png"
+        )
     else:
         plt.show()

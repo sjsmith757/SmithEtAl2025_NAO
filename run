@@ -15,7 +15,7 @@ python calc_nao_budget.py
 for num in {0..6}
     do python plot_NAO_paper_figs.py ${num} 
 done
-python dmd.py 
+python test_dmd_lag.py 
 python plot_dmd_anim.py 
 python spectra.py 
 python dmd_comp.py 

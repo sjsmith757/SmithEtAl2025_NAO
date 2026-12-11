@@ -1,128 +1,246 @@
 #!/usr/bin/env python
 # coding: utf-8
+from contextlib import nullcontext
+from dataclasses import dataclass
+from argparse import ArgumentParser
+from functools import lru_cache, partial
+from typing import Literal, Optional, Sequence
+from string import ascii_lowercase as alphabet
 from pathlib import Path
 import numpy as np
 import xarray as xr
+import matplotlib
 import matplotlib.pyplot as plt
 from matplotlib.contour import ContourSet, QuadContourSet
 from matplotlib.animation import FuncAnimation, PillowWriter
-from functools import partial
-from typing import Optional
-from string import ascii_lowercase as alphabet
+import cartopy.crs as ccrs
+from cartopy.mpl.geoaxes import GeoAxes
+from dask.diagnostics import ProgressBar
+from utils.dask_tools import xr_using_dask
 from utils.dmd_funcs import xr_dmd, recover_dmd
 from calc_EOF import comp_anoms
 from utils.lanczos_filter import lanczos_low_pass
 from utils.calc_emfc import match_grid
-from functools import lru_cache
+from fetch_and_calc_u_budg import fix_era_coords
 
 CODEDIR = Path(__file__).parent
-ROOT = CODEDIR.parent / "data/6hrly"
+ROOT = CODEDIR.parent / "data"
+EPS = 1e-12
 
 
 @lru_cache
-def build_z1z2() -> tuple[xr.DataArray, xr.DataArray]:
-    with xr.open_dataset(
-        ROOT / "EOFs/MERRA2_100.inst6_3d_ana_Np.UNAO_2D.ann.19800101_20231231.nc"
-    ) as ds:
-        EOFs = ds["EOF"].sel(season="ann", lev=slice(900, 100))
-    EOFs /= EOFs.stack(grid=["lev", "lat"]).reduce(np.linalg.norm, "grid").unstack()
-    z1 = EOFs.sel(pcrank=0) + 1j * EOFs.sel(pcrank=1)
-    z2 = EOFs.sel(pcrank=1) + 1j * EOFs.sel(pcrank=0)
+def build_z1z2(pcpath: Path) -> tuple[xr.DataArray, xr.DataArray]:
+    with xr.open_dataset(pcpath) as ds:
+        subset = {"season": "ann"}
+        if "lev" in ds.dims:
+            subset["lev"] = slice(900, 100)
+        elif "lon" in ds.dims:
+            subset["lon"] = slice(-100, 30)
+        EOFs = ds["EOF"].sel(**subset).squeeze()
+    EOFs /= (
+        EOFs.stack(grid=[d for d in EOFs.dims if d != "pcrank"])
+        .reduce(np.linalg.norm, "grid")
+        .unstack()
+    )
+    z1 = (EOFs.sel(pcrank=0) + 1j * EOFs.sel(pcrank=1)).squeeze()
+    z2 = 1j * z1.conj()
     return z1, z2
 
 
 def projmag(X: np.ndarray, e: np.ndarray) -> float:
     return (
         np.abs(X.flatten() @ e.conj().flatten()) / np.linalg.norm(e) / np.linalg.norm(X)
+    ).item()
+
+
+def check12(X: xr.DataArray, Zs: Sequence[xr.DataArray]) -> float:
+    stacked = {"grid": list(Zs[0].dims)}
+    X, *Zs = xr.align(X, *Zs, copy=False)
+    return max(
+        [projmag(X.stack(stacked).values, iZ.stack(stacked).values) for iZ in Zs]
     )
 
 
-def check12(X: xr.DataArray) -> float:
-    z1, z2 = build_z1z2()
-    stacked = {"grid": ["lev", "lat"]}
-    arr = X.sel(lat=z1.lat, lev=z1.lev).stack(stacked).values
-    return max([projmag(arr, iZ.stack(stacked).values) for iZ in [z1, z2]])
+def round_lev(arr: xr.DataArray) -> xr.DataArray:
+    lev = arr["lev"]
+    return arr.assign_coords(
+        lev=lev.where(~np.isclose(lev, 100, atol=10), np.round(lev / 10, 0) * 10)
+    )
+
+
+def truncate_modes(
+    eigs: xr.DataArray, Z: xr.DataArray, nmodes: Optional[int] = None
+) -> tuple[xr.DataArray, xr.DataArray]:
+    eigs_are_complex = np.abs(eigs.imag) > EPS
+    free_modes = [0] + [
+        i
+        for i in Z.mode.values[1:]
+        if ~(eigs_are_complex[i] and eigs_are_complex[i - 1])
+    ]
+    if nmodes is None:
+        nmodes = len(free_modes)
+    plotZ: xr.DataArray = Z.transpose("mode", ...).sel(mode=free_modes)[:nmodes]
+    plot_eigs = eigs[free_modes][:nmodes]
+    # renormalize
+    plotZ = plotZ * xr.where(eigs_are_complex[free_modes][:nmodes], 2.0, 1.0)
+    # need to ensure same sign across datasets
+    if "lev" in plotZ.dims:
+        plotZ = plotZ * -np.sign(
+            plotZ.sel(lat=37.5, lev=250, method="nearest").reset_coords(drop=True)
+        )
+    return plot_eigs, plotZ
+
+
+def make_mode_panel(
+    eig: float,
+    iZ: xr.DataArray,
+    EOFs: Optional[Sequence[xr.DataArray]] = None,
+    panellabel: Optional[str] = None,
+    **plt_kwargs,
+) -> QuadContourSet:
+    ax: plt.Axes | GeoAxes = plt_kwargs.setdefault("ax", plt.gca())
+    if "lev" in iZ.dims:
+        iZ = round_lev(iZ)
+    cs: QuadContourSet = iZ.real.plot.contourf(  # type: ignore
+        cmap=plt.cm.RdBu_r, add_colorbar=False, **plt_kwargs
+    )
+    title_lines = [rf"$\sigma^{{-1}}$: {1/eig.real:.1f} days"]
+    if EOFs is not None:
+        if "lev" in EOFs[0].dims:
+            EOFs = [round_lev(eof) for eof in EOFs]
+        title_lines.insert(
+            0, r"$r_{\text{EOF1}+i\,\text{EOF2}}$: " f"{check12(iZ,EOFs):.2f}"
+        )
+    if np.abs(eig.imag) > EPS:
+        (-iZ.imag).plot.contour(colors="k", **plt_kwargs)  # type: ignore
+        title_lines[-1] += r", $\mathcal{T}\,$: " f"{2*np.pi/eig.imag:.1f} days"
+    ax.set_title("\n".join(title_lines), size=10, zorder=100)
+
+    if "lon" in iZ.dims:
+        ax.set_extent((*iZ.lon[[0, -1]], *iZ.lat[[0, -1]]), crs=ccrs.PlateCarree())
+        ax.coastlines(edgecolor="gray")
+    else:
+        # format y axis
+        ax.set_ylabel("")
+        ax.set_yscale("log")
+        ax.yaxis.set_major_formatter(plt.ScalarFormatter())
+        ax.yaxis.set_minor_formatter(plt.ScalarFormatter())
+        ax.set_yticks([900, 700, 500, 250, 100])
+        ax.set_yticks([], minor=True)
+        # format x axis
+        ax.grid(axis="x", c="k", lw=0.75)
+        ax.set_xlabel("")
+        ax.xaxis.set_major_formatter(lambda x, _pos: f"{x:.0f}\u00b0N")
+        ax.set_xticks(np.arange(15, 76, 30))
+        ax.set_xticks([30, 60], minor=True)
+    if panellabel:
+        ax.text(
+            *(-0.12, 1.12, panellabel),
+            transform=ax.transAxes,
+            weight="bold",
+            ha="right",
+            va="bottom",
+        )
+    return cs
 
 
 def plot_dmd(
-    eigs: xr.DataArray, Z: xr.DataArray, nmodes: Optional[int] = 12, save: bool = False
-):
-    ceigs = np.abs(eigs.imag) > 1e-12
-    plot_eigs = [0] + [i for i in Z.mode.values[1:] if ~(ceigs[i] and ceigs[i - 1])]
-    if nmodes is None:
-        nmodes = len(plot_eigs)
-    plotZ = Z.sel(mode=plot_eigs).isel(mode=slice(0, nmodes))
-    ceigs = ceigs[plot_eigs][:nmodes]
-    plotZ = plotZ * xr.where(ceigs, 2.0 + 2.0j, 1.0)
-    rlevels = np.linspace(-7.0, 7.0, 8)
-    nrows = (nmodes + 2) // 3 + 1
-    fig, axs = plt.subplots(
-        *(nrows, 3),
-        sharey=True,
-        figsize=(6.5, 2.125 * nrows),
-        dpi=300 if save else 100,
-        gridspec_kw={"height_ratios": (nrows - 1) * [1.0] + [0.08]},
-    )
-    ax: plt.Axes
-    plt_kwargs = {
-        "levels": rlevels,
-        "yincrease": False,
-        "extend": "both",
-        "x": "lat",
-        "y": "lev",
-        "add_labels": False,
-    }
-    for i, ax in enumerate(axs.flatten()):
-        if i < nmodes:
-            plt_kwargs.update({"ax": ax})
-            eig = eigs[plot_eigs[i]].values
-            iZ = plotZ.isel(mode=i)
-            lev = iZ["lev"]
-            newlev = lev.where(
-                ~np.isclose(lev, 100, atol=10), np.round(lev / 10, 0) * 10
-            )
-            iZ = iZ.assign_coords(lev=newlev)
-            cs = iZ.real.plot.contourf(  # type: ignore
-                cmap=plt.cm.RdBu_r, add_colorbar=False, **plt_kwargs
-            )
-            ax.axvline(45, c="k", lw=0.75)
-            eig_str = (
-                f"Dynamic Mode {i+1}\n"
-                r"$r_{\text{EOF1}+i\,\text{EOF2}}$: "
-                # EOFs are on different grid, so need to use OG grid
-                f"{check12(plotZ.isel(mode=i)):.2f},\n"
-                rf"$\sigma^{{-1}}$: {1/eig.real:.1f} days"
-            )
-            if ceigs[i]:
-                (-iZ.imag).plot.contour(colors="k", **plt_kwargs)  # type: ignore
-                eig_str += rf", $\mathcal{{T}}\,$: {2*np.pi/eig.imag:.1f} days"
-            ax.set_title(eig_str, size=10, zorder=100)
+    eigs: Sequence[xr.DataArray],
+    Z: Sequence[xr.DataArray],
+    EOFs: Optional[Sequence[Sequence[xr.DataArray]]] = None,
+    nmodes: Optional[int] = 12,
+    *,
+    save: bool = False,
+) -> list[plt.Axes | GeoAxes]:
+    # input checking
+    slp = "lon" in Z[0].dims
+    if (("lev" not in Z[0].squeeze().dims) and (not slp)) or (
+        (("lev" in Z[0].squeeze().dims) and slp)
+    ):
+        raise ValueError("one of either lev or lon must be in Z, but not both")
+    if not all(d in iZ.dims for iZ in Z for d in Z[0].dims) or not all(
+        iZ.ndim == Z[0].ndim for iZ in Z
+    ):
+        raise ValueError("modes should be in the same physical dimensions")
+    if not len(Z) == len(eigs):
+        raise ValueError("must provide exactly one eig for every mode")
+    if EOFs is not None:
+        if not len(EOFs) == len(Z):
+            raise ValueError("must provide exactly one group of EOFs for every mode")
 
-            if (i % 3) == 0:
-                ax.set_ylabel("hPa")
-            ax.set_xlabel("")
-            ax.set_yscale("log")
-            ax.yaxis.set_major_formatter(plt.ScalarFormatter())
-            ax.yaxis.set_minor_formatter(plt.ScalarFormatter())
-            ax.set_yticks([900, 700, 500, 250, 100])
-            ax.set_yticks([], minor=True)
-            ax.xaxis.set_major_formatter(lambda x, _pos: f"{x:.0f}\u00b0N")
-            ax.set_xticks(np.arange(15, 76, 30))
-            ax.set_xticks([30, 60], minor=True)
-            ax.text(
-                -0.12,
-                1.2,
-                f"{alphabet[i]}",
-                transform=ax.transAxes,
-                weight="bold",
-                ha="right",
-                va="bottom",
-            )
-        else:
+    # truncate and renormalize modes
+    plot_eigs: tuple[xr.DataArray]
+    plotZ: tuple[xr.DataArray]
+    plot_eigs, plotZ = zip(
+        *[truncate_modes(eig, iZ, nmodes) for eig, iZ in zip(eigs, Z)]
+    )
+    if nmodes is None:
+        nmodes = plot_eigs[0]["mode"].size
+    nmodes *= len(Z)
+    # setup figure
+    if save:
+        matplotlib.use("Agg")
+        dpi = 300
+    else:
+        dpi = 100
+    plt_kwargs = {"add_labels": False, "extend": "both"}
+    subplot_kw = {}
+    if slp:
+        ncols = 2
+        plt_kwargs["transform"] = ccrs.PlateCarree()
+        subplot_kw["projection"] = ccrs.PlateCarree()
+        un = "hPa"
+        ncolors = 7
+        clevel_width = 3
+        levels = np.linspace(
+            -ncolors * clevel_width / 2.0, ncolors * clevel_width / 2.0, ncolors + 1
+        )
+    else:
+        clevel_width = 1.5
+        ncols = min(nmodes, 3)
+        plt_kwargs["y"] = "lev"
+        plt_kwargs["yincrease"] = False
+        un = "m/s"
+        levels = np.insert(np.arange(-6.0, 7.0, 1.5), 4, -0.5)
+        levels[levels.size // 2] = 0.5
+    plt_kwargs["levels"] = levels
+    nrows = (nmodes + ncols - 1) // ncols + 1
+    fig, axs = plt.subplots(
+        *(nrows, ncols),
+        sharey=True,
+        figsize=(6.5 / (2 if nmodes == 1 else 1), 2 * nrows + 0.25),
+        dpi=dpi,
+        gridspec_kw={"height_ratios": (nrows - 1) * [1.0] + [0.08]},
+        subplot_kw=subplot_kw,
+    )
+    for i, ax in enumerate(axs.flatten()):
+        if i >= nmodes:
             ax.remove()
-    cax = fig.add_subplot(axs[0, 0].get_gridspec()[-1, :])
-    plt.colorbar(cs, cax=cax, location="bottom", label="[m/s]")
+        else:
+            plt_kwargs.update({"ax": ax})
+            ids = i // (nmodes // len(Z))
+            imode = i % (nmodes // len(Z))
+            cs = make_mode_panel(
+                plot_eigs[ids][imode].item(),
+                plotZ[ids][imode],
+                EOFs[ids],
+                panellabel=alphabet[i] if nmodes > 1 else None,
+                **plt_kwargs,
+            )
+            if not slp:
+                if (i % nrows) == 0:
+                    ax.set_ylabel("hPa")
+    cax = fig.add_subplot(axs.flatten()[0].get_gridspec()[-1, :])
+    plt.colorbar(
+        cs,
+        cax=cax,
+        location="bottom",
+        label=f"[{un}]",
+        aspect=25,
+        spacing="proportional",
+    )
     plt.tight_layout()
+    return axs.flatten().tolist()
 
 
 def animate_3d_array(arr: xr.DataArray, clim: Optional[xr.DataArray] = None):
@@ -193,56 +311,247 @@ def animate_3d_array(arr: xr.DataArray, clim: Optional[xr.DataArray] = None):
     return fig, anim
 
 
+def load_raw_data(nc: Path, do_era: bool, do_slp: bool, **open_kwargs) -> xr.DataArray:
+    arr = xr.open_dataarray(nc, **open_kwargs)
+    if do_slp:
+        if do_era:
+            arr = fix_era_coords(arr)
+        arr = arr.sel(lon=slice(-100, 30), lat=slice(15, 75)) / 100
+        arr = arr.assign_coords(time=arr.time.values.astype("M8[D]").astype("M8[ns]"))
+    else:
+        arr = match_grid(arr, ["lat", "lev"], roll_lon=False).sel(
+            lev=slice(925, 70), lat=slice(15, 75)
+        )
+    if xr_using_dask(arr):
+        arr = arr.chunk({"time": -1, "lat": 5, "lon": -1})
+    return arr
+
+
+def compute_modes(nc: Path, do_era: bool, do_slp: bool, **open_kwargs):
+    anomnc = get_tempfile(nc, "ANOM")
+    if not anomnc.exists():
+        arr = load_raw_data(nc, do_era, do_slp, **open_kwargs)
+        anoms = comp_anoms(arr, grouper="date", rolling_nday=7).transpose(
+            "time", *(("lat", "lon") if do_slp else ("lev", "lat"))
+        )
+        if verbose:
+            print(f"{arr.name} anomalies computed", flush=True)
+    else:
+        anoms = xr.open_dataarray(anomnc, **open_kwargs)
+        if xr_using_dask(anoms):
+            anoms = anoms.chunk({"lat": 5})
+    if "lon" in anoms.dims:
+        anoms = anoms.sel(
+            lon=slice(-90, 20),
+            # time=anoms.time.dt.month.isin(list(range(1, 5)) + [11, 12]),
+        )
+    eigs, Z, dmdts = xr_dmd(anoms, 10 if do_slp else 40, n=0.9)
+    if verbose:
+        print(f"{eigs.size} modes found", flush=True)
+    dmdds = xr.merge([eigs, Z, dmdts])
+    pbar = ProgressBar if xr_using_dask(dmdds) else nullcontext
+    rvalues = ""
+    if not do_slp:
+        arrvals = anoms.isel(lev=slice(1, -1)).values
+        with pbar():
+            fullr = projmag(
+                recover_dmd(dmdts, Z, mode=slice(None)).transpose(*anoms.dims).values,
+                arrvals,
+            )
+            propr = projmag(
+                recover_dmd(dmdts, Z, mode=slice(2)).transpose(*anoms.dims).values,
+                arrvals,
+            )
+            propr3 = projmag(
+                recover_dmd(dmdts, Z, mode=slice(5)).transpose(*anoms.dims).values,
+                arrvals,
+            )
+        rvalues = (
+            f"full reconstruction r={fullr:.3f}\n"
+            f"prop mode reconstruction r={propr:.3f}\n"
+            f"3 mode reconstruction r={propr3:.3f}\n"
+        )
+        dmdds.attrs["rvalues"] = rvalues
+    dmdnc = get_tempfile(nc, "DMD")
+    with pbar():
+        dmdds.to_netcdf(dmdnc, auto_complex=True)
+
+
+def get_tempfile(nc: Path, mode: Literal["DMD", "ANOM"]) -> Path:
+    # variable name is in a different spot in era5 vs merra2
+    fieldstr = nc.name.split(".")[-4 if nc.name[0] == "e" else -3]
+    field_in_nc = "_".join([sub for sub in fieldstr.split("_") if not sub.isnumeric()])
+    if mode.upper() == "DMD":
+        outvar = field_in_nc.split("_")[0] + "_DMD"
+    elif mode.upper() == "ANOM":
+        outvar = f"{field_in_nc}_ANOM"
+    else:
+        return ValueError("mode must be either 'DMD' or 'ANOM'")
+    outvar = outvar.lower() if field_in_nc.lower() == field_in_nc else outvar.upper()
+    return nc.parent / nc.name.replace(field_in_nc, outvar)
+
+
+def get_input_files(do_era: bool, do_slp: bool) -> tuple[Path, Path]:
+    if do_era:
+        dataset = "ERA5"
+        if do_slp:
+            nc = "e5.oper.an.sfc.128_151_msl.ll025sc.1979010100_2023123100.nc"
+            pcnc = "e5.oper.an.sfc.128_151_msl.NAO_2D.ann.1979010100_2023123100.nc"
+        else:
+            nc = "e5.oper.an.pl.128_u_nabar.ll025uv.1980010100_2023123118.nc"
+            pcnc = "e5.oper.an.pl.128_u_nabar.UNAO_2D.ann.1980010100_2023123118.nc"
+    else:
+        dataset = "MERRA2"
+        if do_slp:
+            nc = "MERRA2.instD_3d_ana_Np.SLP.198001_202312.nc"
+            pcnc = "MERRA2.instD_3d_ana_Np.NAO_2D.ann.198001_202312.nc"
+        else:
+            nc = "MERRA2_100.inst6_3d_ana_Np.U_NABAR.19800101_20231231.nc"
+            pcnc = "MERRA2_100.inst6_3d_ana_Np.UNAO_2D.ann.19800101_20231231.nc"
+
+    fd = ROOT / f"{dataset}/{'daily' if do_slp else '6hrly'}"
+    return fd / nc, fd / "EOFs" / pcnc
+
+
+@dataclass
+class ArgNamespace:
+    era: bool
+    combine: bool
+    slp: bool
+    animate: bool
+    show: bool
+    overwrite: bool
+    verbose: bool
+
+
+def build_CLI() -> ArgNamespace:
+    parser = ArgumentParser(description="compute DMD modes")
+    dsgroup = parser.add_mutually_exclusive_group()
+    dsgroup.add_argument(
+        "--era", action="store_true", help="compute for ERA5 instead of MERRA2"
+    )
+    dsgroup.add_argument(
+        "--combine", action="store_true", help="plot leading mode of each dataset"
+    )
+    parser.add_argument(
+        "--slp", action="store_true", help="compute for SLP instead of U"
+    )
+    parser.add_argument(
+        "--animate", action="store_true", help="create a 2D animation of the mode"
+    )
+    parser.add_argument(
+        "--show", action="store_true", help="show the figure instead of saving"
+    )
+    parser.add_argument(
+        "--overwrite", action="store_true", help="overwrite DMD file if precomputed"
+    )
+    parser.add_argument("-v", "--verbose", action="store_true", help="verbose output")
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
 
-    save = True
-    animate = False
+    args = build_CLI()
+    do_slp = args.slp
+    do_era = args.era
+    animate = args.animate
+    save = not args.show
+    verbose = args.verbose
+    overwrite = args.overwrite
+    combo = args.combine
+
     odir = CODEDIR.parent / "results/paper_NAO_figs/"
     odir.mkdir(exist_ok=True)
 
-    unc = ROOT / "MERRA2_100.inst6_3d_ana_Np.U_NABAR.19800101_20231231.nc"
-    uds = xr.open_dataset(unc)  # .sel(time=slice("2010-01-01", None))
-    u = match_grid(uds.U, ["lat", "lev"], roll_lon=False).sel(
-        lev=slice(925, 70), lat=slice(15, 75)
-    )
-
-    u_anom = comp_anoms(u).transpose("time", "lev", "lat")
-    eigs, Z, u_ts = xr_dmd(u_anom, 10 * 4, n=0.9)
-    print(f"{eigs.size} modes found")
-
-    if animate:
-        u_ts_low = lanczos_low_pass(u_ts.sel(mode=slice(3)), 1 / (8 * 4), window=301)
-        recon = recover_dmd(u_ts_low, Z, mode=slice(3))
-        timebnds = slice("2011-11-01", "2012-04-30")
-        u_rec = recon.sel(time=timebnds)
-        u_mean = u.sel(time=timebnds).mean("time")
-
-        fig, anim = animate_3d_array(u_rec, u_mean)
-
-        if save:
-            writer = PillowWriter(fps=50)
-            anim.save(
-                odir / f"u_prop3.{timebnds.start}_{timebnds.stop}.gif",
-                writer=writer,
-                progress_callback=lambda i, n: (
-                    print(f"Saving frame {i+1}/{n}") if i % 50 == 0 else None
-                ),
-            )
+    Z_list: list[xr.DataArray] = []
+    EOF_list: list[list[xr.DataArray]] = []
+    eigs_list: list[xr.DataArray] = []
+    if combo:
+        doing_datasets = [False, True]
+        datasets: list[str] = ["MERRA2", "ERA5"]
     else:
-        stdu = np.abs(u_ts).std("time")  # type: ignore
-        plot_dmd(eigs, Z * stdu, nmodes=3)
+        doing_datasets = [do_era]
+        datasets = []
+    for do_era in doing_datasets:
+        nc, pcnc = get_input_files(do_era, do_slp)
 
-        recon_prop = recover_dmd(u_ts, Z, mode=slice(2))
-        recon = recover_dmd(u_ts, Z, mode=slice(None))
-        recon3 = recover_dmd(u_ts, Z, mode=slice(5))
-        u_anom = u_anom.sel(lev=slice(900, 100))
-        print(f"full reconstruction r={projmag(recon.values, u_anom.values):.2f}")
-        print(
-            "prop mode reconstruction "
-            f"r={projmag(recon_prop.values, u_anom.values):.2f}"
+        open_kwargs = {}
+        if do_slp:
+            open_kwargs["chunks"] = {"time": -1}
+        dmdnc = get_tempfile(nc, "DMD")
+        if not dmdnc.exists() or overwrite:
+            compute_modes(nc, do_era, do_slp, **open_kwargs)
+
+        dmdds = xr.open_dataset(dmdnc, auto_complex=True)
+        dmdts = dmdds["DySeries"]
+        stdz = np.abs(dmdts).std("time")  # type: ignore
+        dmdts /= stdz
+        Z = dmdds["DyModes"] * stdz
+        Z_list.append(Z)
+        eigs_list.append(dmdds["DyEvals"])
+        rvalues = dmdds.attrs.get("rvalues", "")
+        print(rvalues, flush=True)
+
+        EOFs = build_z1z2(pcnc)
+        EOF_list.append(EOFs)
+
+        if animate:
+            ts_low = lanczos_low_pass(dmdts.sel(mode=slice(3)), 1 / (8 * 4), window=301)
+            recon = recover_dmd(ts_low, Z, mode=slice(3))
+            timebnds = slice("2011-11-01", "2012-04-30")
+            arr_rec = recon.sel(time=timebnds)
+            arr_mean = (
+                load_raw_data(nc, do_era, do_slp, **open_kwargs)
+                .sel(time=timebnds)
+                .mean("time")
+            )
+
+            matplotlib.use("Agg" if save else "tkAgg")
+
+            fig, anim = animate_3d_array(arr_rec, arr_mean)
+
+            if save:
+                writer = PillowWriter(fps=50)
+                anim.save(
+                    odir / f"u_prop3.{timebnds.start}_{timebnds.stop}.gif",
+                    writer=writer,
+                    progress_callback=lambda i, n: (
+                        print(f"Saving frame {i+1}/{n}") if i % 50 == 0 else None
+                    ),
+                )
+
+    match (combo, do_slp):
+        case (True, True):
+            plot_modes = 2
+        case (True, False):
+            plot_modes = 1
+        case (False, True):
+            plot_modes = 4
+        case (False, False):
+            plot_modes = 3
+
+    axs = plot_dmd(eigs_list, Z_list, EOF_list, nmodes=plot_modes, save=save)
+
+    if combo:
+        lab_kwargs = {"ha": "center", "va": "center", "size": 12}
+        if do_slp:
+            lab_kwargs["rotation"] = 90
+            for lab, ax in zip(datasets, axs[::2]):
+                ax.text(*(-0.12, 0.5, lab), transform=ax.transAxes, **lab_kwargs)
+            plt.subplots_adjust(left=0.08)
+        else:
+            lab_kwargs["va"] = "bottom"
+            for lab, ax in zip(datasets, axs):
+                ax.text(*(0.5, 1.2, lab), transform=ax.transAxes, **lab_kwargs)
+            plt.subplots_adjust(top=0.82)
+
+    if save:
+        plt.savefig(
+            odir
+            / (
+                ("combined" if combo else "ERA5" if do_era else "MERRA2")
+                + f".{'slp' if do_slp else 'u'}_dmd{plot_modes}.2D.1980_2023.png"
+            )
         )
-        print(f"3 mode reconstruction r={projmag(recon3.values, u_anom.values):.2f}")
-        if save:
-            plt.savefig(odir / "MERRA2.u_dmd.2D.1980_2023.png")
     if not save:
         plt.show()
