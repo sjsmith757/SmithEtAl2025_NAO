@@ -229,7 +229,7 @@ def get_freq_mult(arr: xr.DataArray) -> int:
 if __name__ == "__main__":
     from sys import argv
 
-    save = False
+    save = True
     od = ROOT / "results/paper_NAO_figs"
     od.mkdir(exist_ok=True)
 

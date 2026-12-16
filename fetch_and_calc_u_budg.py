@@ -340,6 +340,8 @@ def plot_var(f: Path):
                 *(850, 700, 500, 300, 200, 100),
                 meanda["lev"].min().item(),
             ]
+            if yticks[-2] - yticks[-1] < 25:
+                yticks.pop(-1)
             plt.yticks(yticks, [f"{int(t)}" for t in yticks])
             plt.yticks([], minor=True)
         else:

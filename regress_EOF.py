@@ -201,10 +201,29 @@ if __name__ == "__main__":
 
     parser = ArgumentParser(description="regress collections of variables against EOFs")
     parser.add_argument(
-        "basevar", help="variables to regress", choices=["PRECTOT", "SST"] + ERA_VARS
+        "basevar",
+        help="variables to regress; some basevars include extra variables",
+        choices=["PRECTOT", "SST"] + ERA_VARS,
     )
-    parser.add_argument("-r", "--return-range", action="store_true")
-    parser.add_argument("--seasons", nargs="+", type=str, default=["ann"])
+    parser.add_argument(
+        "-r",
+        "--return-range",
+        action="store_true",
+        help="compute bootstrapped spread of regression coefficients",
+    )
+    parser.add_argument(
+        "-s",
+        "--subset-years",
+        action="store_true",
+        help="compute coefficients for just a few months for testing",
+    )
+    parser.add_argument(
+        "--seasons",
+        nargs="+",
+        type=str,
+        default=["ann"],
+        help="which seasons to subselect before regressing",
+    )
     args = parser.parse_args()
 
     # mode must be in mode_atts
@@ -212,6 +231,7 @@ if __name__ == "__main__":
     ssn_list: list[str] = args.seasons
     basevar: Literal["PRECTOT", "SST", "MTPR", "SSTK", "MSL", "2T"] = args.basevar
     compute_rng: bool = args.return_range
+    subset_years = args.subset_years
 
     data_root = ROOT / f"{'ERA5' if basevar in ERA_VARS else 'MERRA2'}"
 
@@ -219,8 +239,11 @@ if __name__ == "__main__":
     basic_mode = mode.split("_")[0]
     lags = [10, 14] if basevar[:3] == "SST" else [0]
     firsttime = "19820101T00" if basevar == "SST" else "19800101T00"
-    # lasttime = "19820331T23" if basevar == "SST" else  "19800331T23"
-    lasttime = "20231231T23"
+
+    if subset_years:
+        lasttime = "19820331T23" if basevar == "SST" else "19800331T23"
+    else:
+        lasttime = "20231231T23"
     sub = MODE_SUBSET[basic_mode]
 
     odir = data_root / f"daily/EOFs/regs/{basic_mode}"

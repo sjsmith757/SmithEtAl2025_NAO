@@ -833,12 +833,12 @@ def compute_cross_EOF(
     m1 = mzds["EMFC"].sel(pcrank=0)
     m2 = mzds["EMFC"].sel(pcrank=1)
     if daily:
-        pc1 = pc1.coarsen(time=4).mean()  # type:ignore
-        pc2 = pc2.coarsen(time=4).mean()  # type:ignore
-        z1 = z1.coarsen(time=4).mean()  # type:ignore
-        z2 = z2.coarsen(time=4).mean()  # type:ignore
-        m1 = m1.coarsen(time=4).mean()  # type:ignore
-        m2 = m2.coarsen(time=4).mean()  # type:ignore
+        pc1 = pc1.coarsen(time=4).mean()  # type: ignore
+        pc2 = pc2.coarsen(time=4).mean()  # type: ignore
+        z1 = z1.coarsen(time=4).mean()  # type: ignore
+        z2 = z2.coarsen(time=4).mean()  # type: ignore
+        m1 = m1.coarsen(time=4).mean()  # type: ignore
+        m2 = m2.coarsen(time=4).mean()  # type: ignore
     else:
         t0 *= 4
         tend *= 4
@@ -1142,7 +1142,7 @@ if __name__ == "__main__":
     # saving = False
 
     parser = ArgumentParser(
-        description="plot supplemental figures for Smith et al. 2025"
+        description="plot supplemental figures for Smith et al. 2026"
     )
     parser.add_argument(
         "num",

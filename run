@@ -1,23 +1,41 @@
 #!/usr/bin/env bash
 set -e
-source activate
-tar -xf ../data/data.tar -C .. --no-same-owner 
+# source activate
+tar -xf ../data/data.tar -C ../data --no-same-owner 
 
-python fetch_nao_merra.py 
+python fetch_and_calc_u_budg.py 
+python fetch_and_calc_u_budg.py ERA
 python calc_EOF.py 
-python calc_EOF.py --lev 
+python calc_EOF.py --twod 
+python calc_EOF.py --era
+python calc_EOF.py --era --twod
+python calc_EOF.py --slp
+python calc_EOF.py --era --slp
 python proj_EOF.py U_NABAR_VINT -i 
 python proj_EOF.py MOM_FLX_NABAR_VINT 
 python proj_EOF.py MOM_FLX_NABAR_VINT_UP 
-python regress_EOF.py PRECTOT 
-python regress_EOF.py SST 
+python proj_EOF.py u_nabar_vint -i --era
+python proj_EOF.py mom_flx_nabar_vint --era 
+python proj_EOF.py mom_flx_nabar_vint_up --era
+python regress_EOF.py PRECTOT -s
+python regress_EOF.py SST -s
+python regress_EOF.py MTPR -s
+python regress_EOF.py SSTK -s
+python regress_EOF.py MSL -s
+python regress_EOF.py 2T -s
 python calc_nao_budget.py 
-for num in {0..6}
-    do python plot_NAO_paper_figs.py ${num} 
+python calc_nao_budget.py ERA5
+for num in {0..6}; do 
+    python plot_NAO_paper_figs.py ${num} 
+    python plot_NAO_paper_figs.py ${num} --era
 done
-python test_dmd_lag.py 
-python plot_dmd_anim.py 
-python spectra.py 
+python test_dmd_lag.py --twod
+python test_dmd_lag.py --twod --era
+python plot_dmd_anim.py --combine
+python spectra.py U-SLP
+python spectra.py U-PC
+python spectra.py SLP-PC
 python dmd_comp.py 
+python dmd_comp.py ERA
 python am_noise.py 
 python am_noise.py -i 
